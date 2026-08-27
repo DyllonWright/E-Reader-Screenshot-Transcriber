@@ -143,7 +143,7 @@ Contains the same algorithms (fuzzRatio, findOverlapFuzzy, checkHeaderColors, ge
 | `GET` | `/api/gemini-stats` | Fetch Gemini API response times, model specs, and token usage aggregated by 24hr UTC windows |
 | `POST` | `/api/clear-gemini-stats` | Reset recorded Gemini stats history (`gemini_stats.json`) |
 
-**Port:** `3301` (avoids conflict with common dev servers on 3000)
+**Port:** `3301` for user runtime (`run.bat`), `3302` for developer / agent testing (`npm run dev` with `NO_AUTO_OPEN=1`). Avoids conflict with common dev servers on 3000.
 
 ---
 

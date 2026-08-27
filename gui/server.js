@@ -2495,7 +2495,7 @@ app.get("/api/constellation-finish-stream", async (req, res) => {
 });
 
 // Start express server
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`================================================`);
   console.log(` E-Reader Screenshot Transcriber GUI Online     `);
   console.log(` Server active on: http://localhost:${PORT}      `);
@@ -2505,4 +2505,14 @@ app.listen(PORT, () => {
   if (!process.env.NO_AUTO_OPEN) {
     exec(`start http://localhost:${PORT}`);
   }
+});
+
+server.on("error", (err) => {
+  if (err.code === "EADDRINUSE") {
+    console.error(`\n[ERROR] Port ${PORT} is already in use by another running process.`);
+    console.error(`Please close any existing instances or terminate the process on port ${PORT} before running again.\n`);
+  } else {
+    console.error(`\n[ERROR] Server failed to start:`, err.message);
+  }
+  process.exit(1);
 });

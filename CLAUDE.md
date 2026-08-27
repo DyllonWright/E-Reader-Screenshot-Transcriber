@@ -10,8 +10,9 @@ legacy headless CLI.
 decisions. `GEMINI.md` carries the same orientation for the Gemini
 CLI; keep both routing to `ARCHITECTURE.md` rather than duplicating.
 
-- Run: `run.bat` (installs deps, starts GUI, opens browser), or
-  `npm install` + `node gui/server.js`
+- **User runtime:** `run.bat` (installs deps, starts GUI on port `3301`, opens browser).
+- **Agent / Dev runtime:** Use `npm run dev` (runs on dev port `3302` with `NO_AUTO_OPEN=1`).
+- **Never occupy port 3301 with long-running background tasks.** Port 3301 is reserved for the user's live GUI session. Always terminate any background dev servers when testing is finished.
 - Requires `GEMINI_API_KEY` in `.env` (gitignored)
 - `.ocr_cache/` and `.pipeline_cache/` rebuild on demand after deletion
 

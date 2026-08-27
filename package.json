@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "start": "node gui/server.js",
+    "dev": "node -e \"process.env.PORT=process.env.PORT||'3302'; process.env.NO_AUTO_OPEN='1'; require('./gui/server.js')\"",
     "test": "node gui/lib/__tests__/keyRing.test.js && node gui/lib/__tests__/retryLoop.test.js && node gui/lib/__tests__/constellation.test.js"
   },
   "keywords": [],

@@ -85,7 +85,7 @@ Place screenshots in `screenshots/`, run the command. Output goes to `output/`.
 *   **Gemini model:** `gemini-flash-latest` — free-tier quota-efficient. Update in **both** `gui/server.js` and `processScreenshots.js` if changing.
 *   **API quota design:** Illustration naming = 1 call/day total (all bundled). Text cleanup = 1–2 calls/day at ≤50 pages per batch.
 *   **Output format:** `# Reading – [[YYYY-MM-DD]]` header, bold `**HH:MM:SS**` timestamp per entry, `![[filename.jpg]]` for illustrations.
-*   **Port:** `3301` (avoid conflict with other common dev servers).
+*   **Port:** `3301` for GUI runtime (`run.bat` auto-reclaims port 3301 if an orphaned background process is holding it); dev/agent server runs on `3302` via `npm run dev` (`NO_AUTO_OPEN=1`).
 *   **Persistent state:** `meta.json` stores book title and per-file illustration hints. `.env` stores the API key. Both are auto-managed by the GUI.
 
 ## Output Format
