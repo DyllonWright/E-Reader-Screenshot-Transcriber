@@ -10,6 +10,7 @@ const { GoogleGenerativeAI } = require("@google/generative-ai");
 const { KeyRing, fingerprint, defaultRingPath, scrubSecrets } = require("./lib/keyRing");
 const geminiRetry = require("./lib/geminiRetry");
 const { Pace } = require("./lib/geminiPace");
+const { ConstellationRun, markFatal, DEFAULT_MAX_IN_FLIGHT, DEFAULT_ROUNDS } = require("./lib/constellation");
 
 // Load initial environment
 require("dotenv").config({ path: path.join(__dirname, "..", ".env") });
@@ -69,6 +70,33 @@ const deadKeys = new Set();
 // one file per date, read whole and written whole, so two concurrent runs on
 // one date would overwrite each other's finished batches.
 const runningDates = new Set();
+
+// --- Constellation Run eligibility ----------------------------------------
+//
+// A day qualifies for the parallel run only when nothing about it needs a
+// human. That means: OCR finished, and ZERO illustrations — cropping and naming
+// a picture is a review-grid job, and a run that dispatches thirty days
+// unattended cannot stop halfway to ask about one. A day carrying illustrations
+// is not an error here; the run simply steps over it and says why, so a loose
+// image day never blocks the text days behind it.
+//
+// The rule lives in ONE function because two copies of it (browser and server)
+// drift, and the drift shows up as a day the button offers and the server then
+// refuses.
+function constellationVerdict({ status, totalFiles, imageCount, pendingCount }) {
+  if (!totalFiles) return { eligible: false, reason: "no screenshots" };
+  if (pendingCount > 0 || status === "ocr_active") return { eligible: false, reason: "still analyzing" };
+  if (imageCount > 0) {
+    return {
+      eligible: false,
+      reason: imageCount === 1 ? "1 illustration to crop" : `${imageCount} illustrations to crop`
+    };
+  }
+  if (status === "paused") return { eligible: false, reason: "draft already waiting" };
+  if (status === "completed") return { eligible: false, reason: "already finalized" };
+  if (status !== "ocr_done") return { eligible: false, reason: status };
+  return { eligible: true, reason: null };
+}
 
 // Settle `.env` on exactly one active key at start-up. Two uncommented keys
 // make every label a lie, and dotenv silently takes the last.
@@ -946,6 +974,10 @@ app.get("/api/status", async (req, res) => {
 
       resultGroups[date] = items;
 
+      const imageCount = items.filter((i) => i.type === "image").length;
+      const textCount = items.filter((i) => i.type === "text").length;
+      const pendingCount = items.filter((i) => i.type === "pending").length;
+
       // Determine batch status. Palette (UI): ocr_active = Analyzing (cyan pulse),
       // ocr_done = Ready (green/go), paused = Resume Draft (amber), completed = Finalized
       // (violet). Archived batches have no live screenshots and surface via archivedInfo.
@@ -976,11 +1008,21 @@ app.get("/api/status", async (req, res) => {
         }
       }
 
+      const verdict = constellationVerdict({ status, totalFiles, imageCount, pendingCount });
+
       datesInfo.push({
         date,
         totalFiles,
         ocrCachedCount,
-        status
+        status,
+        textCount,
+        imageCount,
+        pendingCount,
+        // The browser renders the checkbox from these two and never re-derives
+        // the rule; `/api/constellation-stream` re-checks it anyway, because a
+        // page left open for an hour holds a stale answer.
+        constellationEligible: verdict.eligible,
+        constellationReason: verdict.reason
       });
     }
 
@@ -1701,13 +1743,17 @@ Return ONLY the formatted text. Do not add any extra titles, commentary, or intr
 });
 
 // Finalize Reviewed Filenames, Crop Images, & Generate Daily Note Chronologically
-app.post("/api/finalize", async (req, res) => {
-  const { date, draftContent, illustrations } = req.body;
-  if (!date || !draftContent) {
-    return res.status(400).json({ success: false, error: "Missing date or draft content" });
-  }
-
-  try {
+/**
+ * Write one day's note, crop its illustrations, stamp its cache "completed".
+ *
+ * Lifted out of `POST /api/finalize` on 2026-08-27 so the Constellation Run's
+ * bulk finish performs the SAME finalize the single-batch button performs —
+ * append-safe header handling, crop-coordinate merge-back, cache status, all of
+ * it. A second implementation of this would drift from this one, and the drift
+ * would land in the owner's notes.
+ */
+async function finalizeBatch({ date, draftContent, illustrations = [] }) {
+  {
     const meta = readMeta(); // needed for bookTitle in cache update
     const testOutputDir = path.join(outputDir, `${date} Extracted Images`);
     if (illustrations && illustrations.length > 0) {
@@ -1830,6 +1876,22 @@ app.post("/api/finalize", async (req, res) => {
       console.error(`Error updating pipeline cache to completed for ${date}:`, err);
     }
 
+    return {
+      date,
+      mdPath: path.join(outputDir, `${date}.md`),
+      illustrationCount: illustrations.length
+    };
+  }
+}
+
+app.post("/api/finalize", async (req, res) => {
+  const { date, draftContent, illustrations } = req.body;
+  if (!date || !draftContent) {
+    return res.status(400).json({ success: false, error: "Missing date or draft content" });
+  }
+
+  try {
+    await finalizeBatch({ date, draftContent, illustrations: illustrations || [] });
     res.json({ success: true, message: `Perfect sequential finalize complete! Written: output/${date}.md` });
   } catch (err) {
     console.error("Finalize error:", err);
@@ -1870,7 +1932,25 @@ app.get("/api/archive-stream", async (req, res) => {
       sendEvent("error", "Missing date parameter.");
       return res.end();
     }
+    await archiveBatch(date, mode, sendEvent);
+    res.end();
+  } catch (err) {
+    console.error("Archive stream error:", err);
+    sendEvent("error", `Cleanup failed: ${err.message}`);
+    res.end();
+  }
+});
 
+/**
+ * Move (or recycle) one day's raw screenshots and stamp its cache "archived".
+ *
+ * `emit(type, message, extra)` takes the same shape the SSE handlers use, so
+ * the single-batch stream passes its own `sendEvent` straight through and the
+ * bulk finish passes one that prefixes the date. Extracted alongside
+ * `finalizeBatch` on 2026-08-27 for the same reason: one implementation.
+ */
+async function archiveBatch(date, mode, emit = () => {}) {
+  {
     const allFiles = fs.existsSync(screenshotsDir)
       ? fs.readdirSync(screenshotsDir).filter((f) => /\.(jpe?g|png)$/i.test(f))
       : [];
@@ -1885,13 +1965,13 @@ app.get("/api/archive-stream", async (req, res) => {
 
     if (dayFiles.length === 0) {
       // Nothing left in the input folder — treat as already cleared and just stamp it.
-      sendEvent("log", `No raw screenshots found in the input folder for ${date} (already cleared).`);
+      emit("log", `No raw screenshots found in the input folder for ${date} (already cleared).`);
       markBatchArchived(date, mode, 0);
-      sendEvent("complete", "Batch already cleared.", { date, mode, count: 0 });
-      return res.end();
+      emit("complete", "Batch already cleared.", { date, mode, count: 0 });
+      return { date, mode, count: 0, alreadyCleared: true };
     }
 
-    sendEvent("log", `${verb} ${dayFiles.length} raw screenshots for ${date}...`);
+    emit("log", `${verb} ${dayFiles.length} raw screenshots for ${date}...`);
 
     let processed = 0;
 
@@ -1910,20 +1990,20 @@ app.get("/api/archive-stream", async (req, res) => {
             fs.copyFileSync(src, dest);
             fs.unlinkSync(src);
           } catch (e2) {
-            sendEvent("log", `  ⚠️ Could not move ${f}: ${e2.message}`);
+            emit("log", `  ⚠️ Could not move ${f}: ${e2.message}`);
           }
         }
         processed++;
-        sendEvent("progress", `Archiving ${processed}/${dayFiles.length}`, {
+        emit("progress", `Archiving ${processed}/${dayFiles.length}`, {
           value: Math.round((processed / dayFiles.length) * 100),
           processed,
           total: dayFiles.length
         });
         await sleep(60); // brief pause keeps the heartbeat visible
       }
-      sendEvent("log", `Moved ${processed} screenshots into archive/${date}/`);
+      emit("log", `Moved ${processed} screenshots into archive/${date}/`);
     } else {
-      sendEvent("progress", `Sending ${dayFiles.length} files to the Recycle Bin...`, {
+      emit("progress", `Sending ${dayFiles.length} files to the Recycle Bin...`, {
         value: 40,
         processed: 0,
         total: dayFiles.length
@@ -1931,21 +2011,485 @@ app.get("/api/archive-stream", async (req, res) => {
       const paths = dayFiles.map((f) => path.join(screenshotsDir, f));
       await recycleFilesToBin(paths);
       processed = dayFiles.length;
-      sendEvent("progress", `Recycled ${processed}/${dayFiles.length}`, {
+      emit("progress", `Recycled ${processed}/${dayFiles.length}`, {
         value: 100,
         processed,
         total: dayFiles.length
       });
-      sendEvent("log", `Sent ${processed} screenshots to the Recycle Bin.`);
+      emit("log", `Sent ${processed} screenshots to the Recycle Bin.`);
     }
 
     markBatchArchived(date, mode, processed);
     const doneVerb = mode === "delete" ? "Deleted" : "Archived";
-    sendEvent("complete", `${doneVerb} ${processed} screenshots.`, { date, mode, count: processed });
+    emit("complete", `${doneVerb} ${processed} screenshots.`, { date, mode, count: processed });
+    return { date, mode, count: processed, alreadyCleared: false };
+  }
+}
+
+// --- Constellation Run: many text-only days, transcribed in parallel --------
+//
+// See `lib/constellation.js` for the scheduler and the reasoning. This half
+// supplies the work: one day of text pages, cleaned and formatted, banked as a
+// resumable draft.
+
+/**
+ * Run Step 2 for ONE text-only day and leave a `paused` draft behind.
+ *
+ * Deliberately narrower than `/api/process-stream`: no illustration naming, no
+ * crop geometry, no review payload. A day holding an illustration throws a
+ * FATAL error rather than guessing at a filename, because naming and cropping a
+ * picture wants the review grid and a person looking at it.
+ *
+ * `emit(type, message, extra)` matches the SSE shape the rest of the file uses.
+ */
+async function transcribeTextOnlyDate(date, emit = () => {}) {
+  const startedAt = Date.now();
+  const callStats = [];
+  const log = (message) => emit("log", message, { date });
+
+  if (runningDates.has(date)) {
+    throw markFatal(new Error(`A run for ${date} is already in flight.`));
+  }
+  runningDates.add(date);
+
+  try {
+    const meta = readMeta();
+    const files = fs.readdirSync(screenshotsDir).filter((f) => /\.(jpe?g|png)$/i.test(f));
+    const dayFiles = [];
+    for (const file of files) {
+      const dt = parseDateTimeFromFilename(file);
+      if (dt && dt.date === date) {
+        dayFiles.push({ file, path: path.join(screenshotsDir, file), time: dt.time });
+      }
+    }
+    if (dayFiles.length === 0) {
+      throw markFatal(new Error(`No screenshots found for ${date}.`));
+    }
+    dayFiles.sort((a, b) => a.file.localeCompare(b.file));
+
+    // -- Step 1: OCR, normally already cached by the background pass ---------
+    const ocrStartTime = Date.now();
+    let ocrHits = 0;
+    let ocrMisses = 0;
+    const ocrItems = [];
+    for (const item of dayFiles) {
+      const cachePath = path.join(ocrCacheDir, `${item.file}.json`);
+      const wasCached = fs.existsSync(cachePath);
+      const { text, isTextPage } = await ensureOcrCached(item.file, item.path);
+      if (wasCached) ocrHits++; else ocrMisses++;
+      ocrItems.push({ ...item, rawText: text, type: isTextPage ? "text" : "image" });
+    }
+    const ocrDurationMs = Date.now() - ocrStartTime;
+
+    // Re-checked against the CACHE, not against the browser's copy of it. The
+    // page that offered this day may have loaded before its last screenshot
+    // classified, and an illustration reaching the formatter would land in the
+    // note as an un-cropped placeholder nobody asked for.
+    const imageItems = ocrItems.filter((i) => i.type === "image");
+    if (imageItems.length > 0) {
+      throw markFatal(new Error(
+        `${imageItems.length} illustration(s) here — this day wants the review grid, so the run stepped over it.`
+      ));
+    }
+
+    // -- Step 2 (skipped): illustration naming. Nothing to name. -------------
+
+    // -- Step 3: fuzzy overlap dedup ----------------------------------------
+    const textOcrItems = ocrItems.filter((i) => i.type === "text");
+    const mergedTextItems = [];
+    let duplicatesDiscarded = 0;
+    let trimmedChars = 0;
+    const rawTextTotalChars = textOcrItems.reduce((sum, i) => sum + i.rawText.length, 0);
+
+    for (const item of textOcrItems) {
+      if (mergedTextItems.length === 0) {
+        mergedTextItems.push(item);
+        continue;
+      }
+      const lastItem = mergedTextItems[mergedTextItems.length - 1];
+      const originalItemLength = item.rawText.length;
+      const mergeResult = findOverlapFuzzy(lastItem.rawText, item.rawText);
+
+      if (mergeResult) {
+        if (mergeResult.isDuplicate) {
+          duplicatesDiscarded++;
+          trimmedChars += originalItemLength;
+        } else {
+          trimmedChars += Math.max(0, originalItemLength - mergeResult.newText.length);
+          if (mergeResult.trimmedPreviousText) lastItem.rawText = mergeResult.trimmedPreviousText;
+          item.rawText = mergeResult.newText;
+          mergedTextItems.push(item);
+        }
+      } else {
+        mergedTextItems.push(item);
+      }
+    }
+
+    const finalDedupTextChars = mergedTextItems.reduce((sum, i) => sum + i.rawText.length, 0);
+    const dedupReductionPct = rawTextTotalChars > 0
+      ? parseFloat((((rawTextTotalChars - finalDedupTextChars) / rawTextTotalChars) * 100).toFixed(1))
+      : 0;
+    log(`${dayFiles.length} pages → ${mergedTextItems.length} after dedup (${duplicatesDiscarded} duplicate${duplicatesDiscarded === 1 ? "" : "s"} dropped).`);
+
+    // -- Step 4: the Gemini batches, resumable ------------------------------
+    mergedTextItems.sort((a, b) => a.file.localeCompare(b.file));
+    const ocrResults = mergedTextItems.map((i) => `[TIMESTAMP: ${i.time}]\n${i.rawText}\n---`);
+
+    const GEMINI_BATCH_SIZE = 50;
+    const formattedTextParts = [];
+    const partialPath = path.join(pipelineCacheDir, `${date}.partial.json`);
+    let partial = { date, batches: {} };
+    try {
+      if (fs.existsSync(partialPath)) {
+        const loaded = JSON.parse(fs.readFileSync(partialPath, "utf8"));
+        if (loaded && loaded.batches) partial = loaded;
+      }
+    } catch (err) {
+      console.error(`[Constellation ${date}] Unreadable partial cache, starting fresh:`, err.message);
+    }
+    const chunkKey = (text) =>
+      require("crypto").createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
+
+    const totalBatches = Math.max(1, Math.ceil(ocrResults.length / GEMINI_BATCH_SIZE));
+    let reusedBatches = 0;
+
+    for (let i = 0; i < ocrResults.length; i += GEMINI_BATCH_SIZE) {
+      const chunk = ocrResults.slice(i, i + GEMINI_BATCH_SIZE).join("\n");
+      const cacheKey = chunkKey(chunk);
+      const batchLabel = Math.floor(i / GEMINI_BATCH_SIZE) + 1;
+
+      if (partial.batches[cacheKey]) {
+        formattedTextParts.push(partial.batches[cacheKey]);
+        reusedBatches++;
+        log(`batch ${batchLabel}/${totalBatches} reused from an earlier round — no API call.`);
+        emit("date-progress", `batch ${batchLabel}/${totalBatches} reused`, { date, batch: batchLabel, totalBatches });
+        continue;
+      }
+
+      emit("date-progress", `batch ${batchLabel}/${totalBatches} in flight`, { date, batch: batchLabel, totalBatches });
+
+      const prompt = `You are an OCR cleanup and formatting assistant for e-reader screenshots. I have a batch of texts for a specific day, and your task is to clean them up and format them.
+
+For each text entry provided, follow these rules:
+1.  **Cleanup:** Remove all OCR errors, stray characters, and any user interface elements (like page numbers, battery icons, or clock times) that are not part of the main text.
+2.  **Formatting:**
+    *   The entire passage for a single screenshot should be on one line, with no internal newlines, UNLESS it is dialogue or a list.
+    *   Preserve line breaks for dialogue (e.g., lines starting with "-") and for list items.
+    *   Join paragraphs that were split across multiple lines into a single line.
+3.  **Output Structure:**
+    *   The timestamp must be on its own line and in **bold** (e.g., **HH:MM:SS**).
+    *   The cleaned-up text must start on the very next line.
+    *   Separate each complete entry (timestamp and text) with a single blank line.
+4.  **Special Entries:** If an entry contains "[IMAGE: filename.jpg]", preserve this line exactly as "[IMAGE: filename.jpg]" under its bold timestamp. Do not remove, translate, or alter it.
+
+Here is the batch of texts for the date ${date}. Each entry is separated by "---" and includes a timestamp.
+---
+${chunk}
+---
+Return ONLY the formatted text. Do not add any extra titles, commentary, or introductions.`;
+
+      const { responseText, callStat } = await generateContentWithRetry(prompt, (statusMsg) => {
+        log(`batch ${batchLabel}/${totalBatches} — ${statusMsg}`);
+      }, {
+        type: "transcription",
+        itemCount: Math.min(GEMINI_BATCH_SIZE, ocrResults.length - i),
+        validate: (text) => (text && text.trim() ? null : "empty reply"),
+      });
+
+      if (callStat) callStats.push(callStat);
+      const text = responseText.trim();
+      formattedTextParts.push(text);
+      // Banked before the next batch goes out, so a round that dies later keeps
+      // what this one already paid for.
+      partial.batches[cacheKey] = text;
+      try {
+        fs.writeFileSync(partialPath, JSON.stringify(partial, null, 2), "utf8");
+      } catch (err) {
+        console.error(`[Constellation ${date}] Could not save partial progress:`, err.message);
+      }
+      emit("date-progress", `batch ${batchLabel}/${totalBatches} landed`, { date, batch: batchLabel, totalBatches });
+    }
+
+    const formattedOutput = formattedTextParts.join("\n\n");
+
+    try {
+      if (fs.existsSync(partialPath)) fs.unlinkSync(partialPath);
+    } catch (err) {
+      console.error(`[Constellation ${date}] Could not clear the partial cache:`, err.message);
+    }
+
+    // -- the run summary, same shape the single-batch run records ------------
+    const totalDurationMs = Date.now() - startedAt;
+    const totalGeminiMs = callStats.reduce((sum, c) => sum + c.durationMs, 0);
+    const totalInputTokens = callStats.reduce((sum, c) => sum + c.inputTokens, 0);
+    const totalOutputTokens = callStats.reduce((sum, c) => sum + c.outputTokens, 0);
+    const totalTokens = callStats.reduce((sum, c) => sum + c.totalTokens, 0);
+    const totalWords = formattedOutput.split(/\s+/).filter(Boolean).length;
+
+    const statsHistory = readGeminiStats();
+    const utcDateToday = new Date().toISOString().split("T")[0];
+    const todayStats = (statsHistory.dailyStats && statsHistory.dailyStats[utcDateToday]) || {};
+    const callsTodayCount = todayStats.totalCalls || 0;
+    const requestsTodayCount = todayStats.totalRequests !== undefined ? todayStats.totalRequests : callsTodayCount;
+    const freeTierQuotaLimit = meta.dailyQuotaTarget || 50;
+
+    const lastRunSummary = {
+      date,
+      timestamp: new Date().toISOString(),
+      viaConstellation: true,
+      stage2TotalDurationMs: totalDurationMs,
+      stage2TotalDurationSec: parseFloat((totalDurationMs / 1000).toFixed(2)),
+      geminiDurationMs: totalGeminiMs,
+      geminiDurationSec: parseFloat((totalGeminiMs / 1000).toFixed(2)),
+      callsCount: callStats.length,
+      totalInputTokens,
+      totalOutputTokens,
+      totalTokens,
+      ocrStats: {
+        totalScreenshots: dayFiles.length,
+        hits: ocrHits,
+        misses: ocrMisses,
+        hitRatePct: dayFiles.length > 0 ? parseFloat(((ocrHits / dayFiles.length) * 100).toFixed(1)) : 100,
+        durationMs: ocrDurationMs
+      },
+      dedupStats: {
+        textPagesCount: textOcrItems.length,
+        duplicatesDiscarded,
+        trimmedChars,
+        rawTextChars: rawTextTotalChars,
+        finalTextChars: finalDedupTextChars,
+        reductionPct: dedupReductionPct
+      },
+      yieldStats: {
+        totalWords,
+        wordsPerPage: textOcrItems.length > 0 ? parseFloat((totalWords / textOcrItems.length).toFixed(1)) : 0,
+        tokensPer100Words: totalWords > 0 ? Math.round((totalTokens / totalWords) * 100) : 0
+      },
+      quotaStats: {
+        callsToday: callsTodayCount,
+        requestsToday: requestsTodayCount,
+        quotaLimit: freeTierQuotaLimit,
+        quotaUsedPct: parseFloat(((requestsTodayCount / freeTierQuotaLimit) * 100).toFixed(2))
+      },
+      keyRing: keys.summary(),
+      calls: callStats
+    };
+    recordLastRunStats(lastRunSummary);
+
+    // A `paused` draft, exactly as the single-batch run leaves one — so the day
+    // stays reviewable in Step 3 if the owner would rather read it before it
+    // becomes a note.
+    try {
+      fs.writeFileSync(path.join(pipelineCacheDir, `${date}.json`), JSON.stringify({
+        date,
+        bookTitle: meta.bookTitle || "",
+        draftContent: formattedOutput,
+        illustrations: [],
+        status: "paused",
+        lastRunSummary
+      }, null, 2), "utf8");
+    } catch (err) {
+      console.error(`[Constellation ${date}] Error writing pipeline cache:`, err);
+    }
+
+    return {
+      date,
+      pages: dayFiles.length,
+      mergedPages: mergedTextItems.length,
+      words: totalWords,
+      calls: callStats.length,
+      reusedBatches,
+      totalBatches,
+      durationMs: totalDurationMs
+    };
+  } catch (err) {
+    // A bad prompt, a safety block, or an empty ring answers the same on round
+    // three as on round one. Marking those spares the run thirty minutes spent
+    // reprinting a message it already had.
+    if (!err.noRetry && geminiRetry.classify(err) === geminiRetry.FATAL) markFatal(err);
+    throw err;
+  } finally {
+    runningDates.delete(date);
+  }
+}
+
+// Launch a Constellation Run over the selected dates and stream its progress.
+//
+// `dates` arrives comma-separated. Eligibility gets re-checked inside
+// `transcribeTextOnlyDate` against the OCR cache rather than trusted from the
+// browser, because a page open for an hour holds an hour-old answer.
+app.get("/api/constellation-stream", async (req, res) => {
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+
+  // A run can span half an hour, and the tab can close at any minute of it.
+  // Days already talking to Gemini keep going — their calls are paid for — but
+  // writing their progress into a destroyed socket throws, so the gate closes
+  // the moment the browser leaves.
+  let streamOpen = true;
+  const sendEvent = (type, message, extra = {}) => {
+    if (!streamOpen) return;
+    res.write(`data: ${JSON.stringify({ type, message, ...extra })}\n\n`);
+  };
+
+  const requested = String(req.query.dates || "")
+    .split(",")
+    .map((d) => d.trim())
+    .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
+
+  const maxInFlight = Math.max(1, Math.min(8,
+    parseInt(req.query.concurrency, 10) || DEFAULT_MAX_IN_FLIGHT));
+
+  if (requested.length === 0) {
+    sendEvent("error", "No valid dates selected for the run.");
+    return res.end();
+  }
+  if (!keys.size() && !process.env.GEMINI_API_KEY) {
+    sendEvent("error", "No Gemini API key found. Save a valid key in the settings panel.");
+    return res.end();
+  }
+
+  const run = new ConstellationRun({
+    dates: requested,
+    maxInFlight,
+    rounds: DEFAULT_ROUNDS,
+    runOne: (date) => transcribeTextOnlyDate(date, sendEvent),
+    onEvent: (event) => {
+      const { kind } = event;
+      if (kind === "round-start") {
+        sendEvent("log", event.round === 1
+          ? `Round 1 of ${event.rounds} — ${event.dates.length} day(s), up to ${maxInFlight} in flight, 12s between calls.`
+          : `Round ${event.round} of ${event.rounds} — retrying ${event.dates.length} day(s) that did not land.`);
+        sendEvent("round", `Round ${event.round}/${event.rounds}`, { round: event.round, rounds: event.rounds, dates: event.dates });
+      } else if (kind === "date-start") {
+        sendEvent("date-start", `${event.date} started (attempt ${event.attempt}).`, { date: event.date, round: event.round, attempt: event.attempt });
+      } else if (kind === "date-done") {
+        const r = event.result || {};
+        sendEvent("date-done", `${event.date} landed — ${r.words || 0} words, ${r.calls || 0} call(s), ${(event.ms / 1000).toFixed(1)}s.`, {
+          date: event.date, ms: event.ms, result: r
+        });
+      } else if (kind === "date-failed") {
+        const message = scrubSecrets((event.error && event.error.message) || String(event.error));
+        sendEvent("date-failed", message, {
+          date: event.date, round: event.round, attempt: event.attempt,
+          fatal: event.fatal, final: event.final, error: message
+        });
+      } else if (kind === "round-end") {
+        sendEvent("log", `Round ${event.round} closed — ${event.succeeded} landed, ${event.retrying} queued for the next round, ${event.failed} given up on.`);
+      }
+    }
+  });
+
+  // A browser that walks away should not leave half an hour of scheduled calls
+  // running against the quota with nobody reading the replies.
+  res.on("close", () => {
+    streamOpen = false;
+    run.cancel();
+  });
+
+  try {
+    const summary = await run.start();
+    // The count of rounds actually SPENT, not the ceiling. A day that failed
+    // fatally used one round, and reporting three would describe half an hour
+    // of waiting that never happened.
+    const exhausted = summary.failed.filter((f) => !f.fatal).length;
+    const verdict = summary.failed.length === 0
+      ? `All ${summary.succeeded.length} day(s) transcribed.`
+      : exhausted > 0
+        ? `${summary.succeeded.length} landed, ${exhausted} failed all ${summary.roundsUsed} rounds — try again later.`
+        : `${summary.succeeded.length} landed, ${summary.failed.length} stepped over for a reason another round will not fix.`;
+    sendEvent("complete", verdict, { summary });
     res.end();
   } catch (err) {
-    console.error("Archive stream error:", err);
-    sendEvent("error", `Cleanup failed: ${err.message}`);
+    console.error("Constellation stream error:", err);
+    sendEvent("error", `The run stopped: ${err.message}`);
+    res.end();
+  }
+});
+
+// Bulk finish: finalize each day's draft into its note, then clear its raw
+// screenshots. What the owner used to do one Finalize click and one Archive
+// click at a time, for every day of a backlog.
+app.get("/api/constellation-finish-stream", async (req, res) => {
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+
+  // Writing a note and clearing its screenshots finishes whatever the browser
+  // does; only the narration stops when the socket goes.
+  let streamOpen = true;
+  res.on("close", () => { streamOpen = false; });
+  const sendEvent = (type, message, extra = {}) => {
+    if (!streamOpen) return;
+    res.write(`data: ${JSON.stringify({ type, message, ...extra })}\n\n`);
+  };
+
+  const dates = String(req.query.dates || "")
+    .split(",")
+    .map((d) => d.trim())
+    .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
+  const mode = req.query.mode === "delete" ? "delete" : (req.query.mode === "keep" ? "keep" : "archive");
+
+  if (dates.length === 0) {
+    sendEvent("error", "No valid dates to finish.");
+    return res.end();
+  }
+
+  const finished = [];
+  const problems = [];
+  let index = 0;
+
+  try {
+    for (const date of dates) {
+      index++;
+      const step = Math.round((index / dates.length) * 100);
+      try {
+        const cachePath = path.join(pipelineCacheDir, `${date}.json`);
+        if (!fs.existsSync(cachePath)) throw new Error("no draft cached for this day");
+        const cache = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+        if (!cache.draftContent) throw new Error("the cached entry holds no draft");
+
+        // Illustrations would need names and crop boxes chosen by a person, and
+        // the Constellation Run never produces a day that has them. Refusing
+        // here keeps the bulk path from silently writing an un-cropped note.
+        if (Array.isArray(cache.illustrations) && cache.illustrations.length > 0) {
+          throw new Error(`${cache.illustrations.length} illustration(s) still want the review grid`);
+        }
+
+        if (cache.status === "completed") {
+          sendEvent("log", `${date} — note already written, moving to cleanup.`);
+        } else {
+          await finalizeBatch({ date, draftContent: cache.draftContent, illustrations: [] });
+          sendEvent("log", `${date} — wrote output/${date}.md`);
+        }
+
+        let cleared = 0;
+        if (mode === "keep") {
+          sendEvent("log", `${date} — screenshots left in the input folder.`);
+        } else {
+          const outcome = await archiveBatch(date, mode, (type, message, extra) => {
+            if (type === "log") sendEvent("log", `${date} — ${String(message).trim()}`, extra);
+          });
+          cleared = outcome.count;
+        }
+
+        finished.push({ date, cleared });
+        sendEvent("date-finished", `${date} finished.`, { date, cleared, value: step, index, total: dates.length });
+      } catch (err) {
+        problems.push({ date, message: err.message });
+        sendEvent("date-problem", `${date} — ${err.message}`, { date, error: err.message, value: step, index, total: dates.length });
+      }
+    }
+
+    const verdict = problems.length === 0
+      ? `${finished.length} day(s) finished${mode === "keep" ? "" : mode === "delete" ? " and recycled" : " and archived"}.`
+      : `${finished.length} finished, ${problems.length} needing a look.`;
+    sendEvent("complete", verdict, { finished, problems, mode });
+    res.end();
+  } catch (err) {
+    console.error("Constellation finish error:", err);
+    sendEvent("error", `Bulk finish stopped: ${err.message}`);
     res.end();
   }
 });

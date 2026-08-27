@@ -573,11 +573,32 @@ document.addEventListener("DOMContentLoaded", () => {
     selectedDate: "",
     draftContent: "",
     illustrations: [], // From AI: { originalFile, suggestedName, time }
-    lastRunStats: null
+    lastRunStats: null,
+
+    // --- Constellation Run (off until the switch says otherwise) ---
+    constellationMode: false,
+    constellationPicks: new Set(),   // dates ticked for the run
+    constellationDates: [],          // dates the live run is working through
+    constellationStates: {},         // date -> {state, detail}
+    constellationSummary: null,      // the finished run, read by the Step 4 board
+
+    // One console per day, plus the orchestrator's own.
+    //
+    // A run with four days in flight interleaves four days of Gemini chatter
+    // into one scroll, and the result reads as noise. The console therefore
+    // shows the ORCHESTRATOR ONLY — rounds opening and closing, days starting,
+    // landing, or giving up — until a board tile expands one day into its own
+    // output. Every line still gets recorded as it arrives, so expanding a day
+    // shows its whole history rather than only what it says next.
+    constellationLogs: {},           // "__orch" | date -> [{t, msg, type}]
+    constellationLogScope: "__orch", // which console the terminal currently shows
+    constellationLogAlerts: {}       // date -> true when an error landed unseen
   };
   let ocrPollTimeout = null;
   let geminiTimerId = null;
   let archiveSse = null;
+  let constellationSse = null;
+  let constellationFinishSse = null;
 
   // --- DOM Elements ---
   const stepConfig = document.getElementById("step-ind-config");
@@ -713,6 +734,9 @@ document.addEventListener("DOMContentLoaded", () => {
   setupSlimBar();
   setupCleanup();
   setupEventListeners();
+  // `setupConstellation()` deliberately runs at the BOTTOM of this closure, not
+  // here: its DOM handles are `const`s declared down there, and a `const` read
+  // before its declaration executes throws rather than reading undefined.
 
   // --- API Integrations ---
 
@@ -795,9 +819,19 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
+    const pickMode = appState.constellationMode;
+
     appState.datesInfo.forEach(info => {
+      const eligible = Boolean(info.constellationEligible);
+      const picked = appState.constellationPicks.has(info.date);
       const card = document.createElement("div");
-      card.className = `batch-card status-${info.status}${info.date === selected ? ' selected' : ''}`;
+      card.className = [
+        "batch-card",
+        `status-${info.status}`,
+        (!pickMode && info.date === selected) ? "selected" : "",
+        (pickMode && picked) ? "picked" : "",
+        (pickMode && !eligible) ? "constellation-blocked" : ""
+      ].filter(Boolean).join(" ");
       card.dataset.date = info.date;
 
       let statusBadgeHtml = "";
@@ -825,18 +859,42 @@ document.addEventListener("DOMContentLoaded", () => {
         `;
       }
 
+      const pickBoxHtml = (pickMode && eligible) ? `<span class="batch-pick-box"></span>` : "";
+      const metaRightHtml = (pickMode && !eligible)
+        ? `<span class="batch-skip-reason">skipped — ${info.constellationReason || "not ready"}</span>`
+        : (info.textCount !== undefined
+            ? `<span>${info.textCount} text${info.imageCount ? ` · ${info.imageCount} illustration${info.imageCount === 1 ? "" : "s"}` : ""}</span>`
+            : "");
+
       card.innerHTML = `
         <div class="batch-card-header">
-          <span class="batch-card-date">${info.date}</span>
+          <div class="batch-card-pick">
+            ${pickBoxHtml}
+            <span class="batch-card-date">${info.date}</span>
+          </div>
           ${statusBadgeHtml}
         </div>
         <div class="batch-card-meta">
           <span>Total: ${info.totalFiles} screenshots</span>
+          ${metaRightHtml}
         </div>
         ${progressBarHtml}
       `;
 
       card.addEventListener("click", () => {
+        // In pick mode a click ticks the day for the run rather than opening it.
+        if (appState.constellationMode) {
+          if (!eligible) return;
+          if (appState.constellationPicks.has(info.date)) {
+            appState.constellationPicks.delete(info.date);
+            card.classList.remove("picked");
+          } else {
+            appState.constellationPicks.add(info.date);
+            card.classList.add("picked");
+          }
+          updateConstellationBar();
+          return;
+        }
         // Toggle selection
         document.querySelectorAll(".batch-card").forEach(c => c.classList.remove("selected"));
         card.classList.add("selected");
@@ -853,6 +911,8 @@ document.addEventListener("DOMContentLoaded", () => {
       statWrapper.classList.add("hidden");
       renderEmptyIllustrations();
     }
+
+    updateConstellationBar();
   }
 
   // Render the clickable "recently used books" chips (queue of 3)
@@ -1734,6 +1794,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // --- Stage 4: screenshot cleanup (archive default / delete to Recycle Bin) ---
   function prepareCleanupUI() {
+    // A single-batch finalize always returns Step 4 to its one-day shape, even
+    // when the previous visit left it showing a whole Constellation Run.
+    setSuccessPanelMode("single");
+    if (constellationBoardCard) constellationBoardCard.classList.add("hidden");
     const date = appState.selectedDate;
     const count = (appState.groups[date] || []).length;
     if (cleanupDateEl) cleanupDateEl.textContent = date;
@@ -1817,6 +1881,9 @@ document.addEventListener("DOMContentLoaded", () => {
     appState.selectedDate = "";
     statWrapper.classList.add("hidden");
     renderEmptyIllustrations();
+    if (constellationBoardCard) constellationBoardCard.classList.add("hidden");
+    setSuccessPanelMode("single");
+    appState.constellationPicks.clear();
     setStepActive(stepConfig, panelConfig);
     loadStatus();
   }
@@ -2312,8 +2379,578 @@ document.addEventListener("DOMContentLoaded", () => {
     containerEl.classList.remove("hidden");
   }
 
+  // =========================================================================
+  // CONSTELLATION RUN — many text-only days, transcribed together
+  //
+  // The switch stays OFF until asked for, because the ordinary path is one day
+  // with its illustrations reviewed by hand, and a multi-select that appears
+  // uninvited turns every batch click into a decision.
+  // =========================================================================
+
+  const toggleConstellation = document.getElementById("toggle-constellation");
+  const constellationBar = document.getElementById("constellation-bar");
+  const constellationCount = document.getElementById("constellation-count");
+  const btnConstellationAll = document.getElementById("btn-constellation-all");
+  const btnConstellationNone = document.getElementById("btn-constellation-none");
+  const btnConstellationLaunch = document.getElementById("btn-constellation-launch");
+  const constellationLaunchLabel = document.getElementById("constellation-launch-label");
+  const constellationHelpWrap = document.getElementById("constellation-help-wrap");
+  const constellationHelpPop = document.getElementById("constellation-help");
+  const btnConstellationHelp = document.getElementById("btn-constellation-help");
+
+  const constellationBoardCard = document.getElementById("constellation-board-card");
+  const constellationBoard = document.getElementById("constellation-board");
+  const constellationRoundEl = document.getElementById("constellation-round");
+  const constellationTally = document.getElementById("constellation-tally");
+  const btnConstellationAbort = document.getElementById("btn-constellation-abort");
+  const terminalScope = document.getElementById("terminal-scope");
+  const btnLogAll = document.getElementById("btn-log-all");
+  const logScopeCurrent = document.getElementById("log-scope-current");
+
+  const constellationFinish = document.getElementById("constellation-finish");
+  const cfinishList = document.getElementById("cfinish-list");
+  const cfinishDesc = document.getElementById("cfinish-desc");
+  const cfinishActions = document.getElementById("cfinish-actions");
+  const cfinishProgress = document.getElementById("cfinish-progress");
+  const cfinishProgressBar = document.getElementById("cfinish-progress-bar");
+  const cfinishProgressLabel = document.getElementById("cfinish-progress-label");
+  const cfinishProgressCount = document.getElementById("cfinish-progress-count");
+  const cfinishDone = document.getElementById("cfinish-done");
+  const btnCfinishArchive = document.getElementById("btn-cfinish-archive");
+  const btnCfinishKeep = document.getElementById("btn-cfinish-keep");
+  const btnCfinishSkip = document.getElementById("btn-cfinish-skip");
+
+  const cleanupSection = document.getElementById("cleanup-section");
+  const successStats = document.querySelector("#panel-success .success-stats");
+  const successTitle = document.querySelector("#panel-success .success-title");
+  const successDesc = document.querySelector("#panel-success .success-desc");
+  const successTitleDefault = successTitle ? successTitle.textContent : "";
+  const successDescDefault = successDesc ? successDesc.innerHTML : "";
+
+  const STATE_LABELS = {
+    waiting: "Waiting",
+    running: "In flight",
+    done: "Landed",
+    retry: "Retrying",
+    failed: "Failed",
+    skipped: "Skipped"
+  };
+
+  /**
+   * Keep the help panel inside the window.
+   *
+   * `max-height: 60vh` alone let the panel run off the bottom of a short
+   * window — it scrolled internally, but the part below the fold needed the
+   * PAGE scrolled to reach, which is a poor way to read an explanation. This
+   * measures the room actually below the "?" and flips the panel above the
+   * trigger when there is more room up there.
+   */
+  function positionHelpPopover() {
+    if (!constellationHelpWrap || !constellationHelpPop || !btnConstellationHelp) return;
+    const rect = btnConstellationHelp.getBoundingClientRect();
+    const roomBelow = window.innerHeight - rect.bottom - 24;
+    const roomAbove = rect.top - 24;
+    const flipUp = roomBelow < 260 && roomAbove > roomBelow;
+    constellationHelpWrap.classList.toggle("flip-up", flipUp);
+    constellationHelpPop.style.maxHeight = `${Math.max(180, flipUp ? roomAbove : roomBelow)}px`;
+  }
+
+  function eligibleDates() {
+    return (appState.datesInfo || [])
+      .filter(d => d.constellationEligible)
+      .map(d => d.date);
+  }
+
+  function setConstellationMode(on) {
+    appState.constellationMode = Boolean(on);
+    if (!appState.constellationMode) appState.constellationPicks.clear();
+    if (constellationBar) constellationBar.classList.toggle("hidden", !appState.constellationMode);
+    renderBatchList();
+  }
+
+  function updateConstellationBar() {
+    if (!constellationCount || !btnConstellationLaunch) return;
+    const available = eligibleDates();
+    // A day can leave the eligible list between renders (a new screenshot lands,
+    // OCR reclassifies it). Dropping it from the picks keeps the count honest.
+    for (const date of Array.from(appState.constellationPicks)) {
+      if (!available.includes(date)) appState.constellationPicks.delete(date);
+    }
+    const picked = appState.constellationPicks.size;
+    constellationCount.textContent = available.length === 0
+      ? "no text-only days ready"
+      : `${picked} of ${available.length} text-only day${available.length === 1 ? "" : "s"} picked`;
+    btnConstellationLaunch.disabled = picked === 0;
+    if (constellationLaunchLabel) {
+      constellationLaunchLabel.textContent = picked > 0
+        ? `Launch Constellation Run (${picked})`
+        : "Launch Constellation Run";
+    }
+  }
+
+  function setupConstellation() {
+    if (toggleConstellation) {
+      toggleConstellation.checked = false;
+      toggleConstellation.addEventListener("change", () => setConstellationMode(toggleConstellation.checked));
+    }
+
+    // Progressive disclosure: hover reveals the help, a click pins it open so
+    // it survives the mouse moving away to read it.
+    if (btnConstellationHelp && constellationHelpWrap) {
+      constellationHelpWrap.addEventListener("mouseenter", positionHelpPopover);
+      btnConstellationHelp.addEventListener("focus", positionHelpPopover);
+      window.addEventListener("resize", () => {
+        if (constellationHelpWrap.classList.contains("pinned")) positionHelpPopover();
+      });
+      btnConstellationHelp.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const pinned = constellationHelpWrap.classList.toggle("pinned");
+        btnConstellationHelp.setAttribute("aria-expanded", String(pinned));
+        if (pinned) positionHelpPopover();
+      });
+      document.addEventListener("click", (e) => {
+        if (!constellationHelpWrap.contains(e.target)) {
+          constellationHelpWrap.classList.remove("pinned");
+          btnConstellationHelp.setAttribute("aria-expanded", "false");
+        }
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          constellationHelpWrap.classList.remove("pinned");
+          btnConstellationHelp.setAttribute("aria-expanded", "false");
+        }
+      });
+    }
+
+    if (btnConstellationAll) {
+      btnConstellationAll.addEventListener("click", () => {
+        eligibleDates().forEach(d => appState.constellationPicks.add(d));
+        renderBatchList();
+      });
+    }
+    if (btnConstellationNone) {
+      btnConstellationNone.addEventListener("click", () => {
+        appState.constellationPicks.clear();
+        renderBatchList();
+      });
+    }
+    if (btnConstellationLaunch) {
+      btnConstellationLaunch.addEventListener("click", launchConstellationRun);
+    }
+    if (btnConstellationAbort) {
+      btnConstellationAbort.addEventListener("click", stopConstellationRun);
+    }
+    if (btnLogAll) {
+      btnLogAll.addEventListener("click", () => setLogScope("__orch"));
+    }
+
+    if (btnCfinishArchive) btnCfinishArchive.addEventListener("click", () => runConstellationFinish("archive"));
+    if (btnCfinishKeep) btnCfinishKeep.addEventListener("click", () => runConstellationFinish("keep"));
+    if (btnCfinishSkip) btnCfinishSkip.addEventListener("click", resetToConfig);
+  }
+
+  // --- The consoles: one orchestrator, one per day -------------------------
+
+  const ORCH = "__orch";
+
+  /** Record one line against a console, and paint it when that console shows. */
+  function clog(bucket, msg, type = "info") {
+    const key = bucket || ORCH;
+    if (!appState.constellationLogs[key]) appState.constellationLogs[key] = [];
+    const line = { t: new Date().toLocaleTimeString(), msg, type };
+    const lines = appState.constellationLogs[key];
+    lines.push(line);
+    if (lines.length > 2000) lines.shift();
+
+    // An error arriving on a day nobody watches earns a mark on its tile —
+    // otherwise the only way to find it involves opening every day in turn.
+    if (type === "error" && key !== ORCH && appState.constellationLogScope !== key) {
+      appState.constellationLogAlerts[key] = true;
+      renderConstellationBoard();
+    }
+
+    if (appState.constellationLogScope === key) paintLogLine(line);
+  }
+
+  /** A day's own line, plus the orchestrator's one-line note of the same event. */
+  function clogBoth(date, orchMsg, dayMsg, type = "info") {
+    clog(ORCH, orchMsg, type);
+    clog(date, dayMsg === undefined ? orchMsg : dayMsg, type);
+  }
+
+  function paintLogLine(line) {
+    // The "nothing logged yet" note stops being true the moment it stops being
+    // the only thing in the console.
+    const placeholder = consoleLogs.querySelector(".log-placeholder");
+    if (placeholder) placeholder.remove();
+    const p = document.createElement("p");
+    p.className = `log-${line.type}`;
+    p.textContent = `[${line.t}] ${line.msg}`;
+    consoleLogs.appendChild(p);
+    consoleLogs.scrollTop = consoleLogs.scrollHeight;
+  }
+
+  function setLogScope(scope) {
+    appState.constellationLogScope = scope;
+    delete appState.constellationLogAlerts[scope];
+
+    consoleLogs.innerHTML = "";
+    const lines = appState.constellationLogs[scope] || [];
+    if (lines.length === 0) {
+      const p = document.createElement("p");
+      p.className = "log-info log-placeholder";
+      p.textContent = scope === ORCH
+        ? "[Orchestrator console — rounds, days starting, days landing]"
+        : `[${scope} — nothing logged yet]`;
+      consoleLogs.appendChild(p);
+    } else {
+      lines.forEach(paintLogLine);
+    }
+
+    if (btnLogAll) btnLogAll.classList.toggle("is-active", scope === ORCH);
+    if (logScopeCurrent) {
+      logScopeCurrent.textContent = scope === ORCH ? "" : scope;
+      logScopeCurrent.classList.toggle("hidden", scope === ORCH);
+    }
+    renderConstellationBoard();
+  }
+
+  // --- The live board -------------------------------------------------------
+
+  function setDateState(date, state, detail) {
+    const entry = appState.constellationStates[date] || {};
+    entry.state = state;
+    if (detail !== undefined) entry.detail = detail;
+    appState.constellationStates[date] = entry;
+    renderConstellationBoard();
+  }
+
+  function renderConstellationBoard() {
+    if (!constellationBoard) return;
+    constellationBoard.innerHTML = "";
+    let landed = 0, flying = 0, waiting = 0;
+
+    appState.constellationDates.forEach(date => {
+      const entry = appState.constellationStates[date] || { state: "waiting", detail: "" };
+      if (entry.state === "done") landed++;
+      else if (entry.state === "running") flying++;
+      else if (entry.state === "waiting" || entry.state === "retry") waiting++;
+
+      const viewing = appState.constellationLogScope === date;
+      const alerted = Boolean(appState.constellationLogAlerts[date]);
+      const tile = document.createElement("button");
+      tile.type = "button";
+      tile.className = `cboard-tile state-${entry.state}${viewing ? " is-viewing" : ""}${alerted ? " has-alert" : ""}`;
+      tile.dataset.date = date;
+      tile.title = viewing ? `Showing ${date}'s console` : `Open ${date}'s console`;
+      tile.innerHTML = `
+        <div class="cboard-tile-top">
+          <span class="cboard-date">${date}</span>
+          <span class="cboard-state">${STATE_LABELS[entry.state] || entry.state}</span>
+        </div>
+        <div class="cboard-detail">${entry.detail || "&nbsp;"}</div>
+      `;
+      // The board doubles as the console's tab strip: expanding a day here is
+      // what reveals its per-batch chatter.
+      tile.addEventListener("click", () => setLogScope(viewing ? ORCH : date));
+      constellationBoard.appendChild(tile);
+    });
+
+    if (constellationTally) {
+      constellationTally.textContent = `${landed} landed · ${flying} in flight · ${waiting} waiting`;
+    }
+  }
+
+  /**
+   * Stop the run early, and still land on a summary.
+   *
+   * Closing the EventSource is what tells the server to stop STARTING days —
+   * `res.on("close")` cancels the scheduler there. Days already talking to
+   * Gemini run to the end, since their calls are paid for either way, and every
+   * draft they finish lands in the pipeline cache regardless of whether this
+   * browser is still listening.
+   *
+   * Because closing the stream also forfeits the server's "complete" event, the
+   * summary gets rebuilt here from what the board already knows — otherwise a
+   * stop would strand the days that DID land with no way to finish them.
+   */
+  function stopConstellationRun() {
+    if (!constellationSse) return;
+    constellationSse.close();
+    constellationSse = null;
+    if (btnConstellationAbort) btnConstellationAbort.disabled = true;
+    clog(ORCH, "Stopped. Days already in flight finish on the server, and their drafts save either way.", "info");
+
+    const succeeded = [];
+    const failed = [];
+    const skipped = [];
+    appState.constellationDates.forEach((date) => {
+      const state = (appState.constellationStates[date] || {}).state;
+      if (state === "done") succeeded.push(date);
+      else if (state === "failed") {
+        failed.push({ date, rounds: 1, fatal: true, message: (appState.constellationStates[date] || {}).detail || "failed" });
+      } else {
+        skipped.push(date);
+        setDateState(date, "skipped", state === "running" ? "still running on the server" : "stopped before this day started");
+      }
+    });
+
+    const summary = { succeeded, failed, skipped, roundsUsed: 1, rounds: 3, cancelled: true };
+    appState.constellationSummary = summary;
+    processStepTitle.textContent = "Constellation Run stopped";
+    setTimeout(() => showConstellationFinish(summary), 600);
+  }
+
+  function launchConstellationRun() {
+    const dates = eligibleDates().filter(d => appState.constellationPicks.has(d));
+    if (dates.length === 0) return;
+
+    appState.constellationDates = dates;
+    appState.constellationStates = {};
+    appState.constellationSummary = null;
+    dates.forEach(d => { appState.constellationStates[d] = { state: "waiting", detail: "queued" }; });
+
+    appState.constellationLogs = { [ORCH]: [] };
+    appState.constellationLogAlerts = {};
+    dates.forEach(d => { appState.constellationLogs[d] = []; });
+
+    setStepActive(stepProcess, panelProcess);
+    processBarFill.style.width = "0%";
+    processPercent.textContent = "0%";
+    processStepTitle.textContent = `Constellation Run — ${dates.length} day${dates.length === 1 ? "" : "s"}`;
+
+    if (terminalScope) terminalScope.classList.remove("hidden");
+    setLogScope(ORCH);
+
+    if (constellationBoardCard) constellationBoardCard.classList.remove("hidden");
+    if (btnConstellationAbort) btnConstellationAbort.disabled = false;
+    if (constellationRoundEl) constellationRoundEl.textContent = "Round 1 of 3";
+    renderConstellationBoard();
+
+    if (constellationSse) { constellationSse.close(); constellationSse = null; }
+    constellationSse = new EventSource(
+      `/api/constellation-stream?dates=${encodeURIComponent(dates.join(","))}`);
+
+    constellationSse.addEventListener("message", (e) => {
+      const data = JSON.parse(e.data);
+
+      if (data.type === "log") {
+        // A line carrying a date belongs to that day's console alone; the
+        // orchestrator keeps only what describes the run as a whole.
+        clog(data.date || ORCH, data.message, "info");
+        if (data.date) setDateState(data.date, (appState.constellationStates[data.date] || {}).state || "running", data.message);
+      }
+      else if (data.type === "round") {
+        if (constellationRoundEl) constellationRoundEl.textContent = `Round ${data.round} of ${data.rounds}`;
+        (data.dates || []).forEach(d => {
+          const current = (appState.constellationStates[d] || {}).state;
+          if (current !== "done") setDateState(d, "waiting", data.round > 1 ? `queued for round ${data.round}` : "queued");
+        });
+      }
+      else if (data.type === "date-start") {
+        setDateState(data.date, "running", data.attempt > 1 ? `attempt ${data.attempt} — starting` : "starting");
+        clogBoth(data.date, data.message, `Starting (attempt ${data.attempt}).`);
+      }
+      else if (data.type === "date-progress") {
+        setDateState(data.date, "running", data.message);
+        clog(data.date, data.message, "info");
+      }
+      else if (data.type === "date-done") {
+        const r = data.result || {};
+        setDateState(data.date, "done", `${(r.words || 0).toLocaleString()} words · ${r.calls || 0} call${r.calls === 1 ? "" : "s"} · ${(data.ms / 1000).toFixed(0)}s`);
+        clogBoth(data.date, data.message, `Landed — ${(r.words || 0).toLocaleString()} words across ${r.calls || 0} call(s).`, "success");
+        const landed = Object.values(appState.constellationStates).filter(s => s.state === "done").length;
+        const pct = Math.round((landed / appState.constellationDates.length) * 100);
+        processBarFill.style.width = `${pct}%`;
+        processPercent.textContent = `${pct}%`;
+      }
+      else if (data.type === "date-failed") {
+        if (data.final) {
+          // The tile's badge already reads "Failed"; the detail says what the
+          // badge cannot — how many rounds it took to get there.
+          setDateState(data.date, "failed", data.fatal
+            ? data.message
+            : `after ${data.attempt} rounds — ${data.message}`);
+          clogBoth(data.date, `${data.date} gave up: ${data.message}`, `Gave up: ${data.message}`, "error");
+        } else {
+          setDateState(data.date, "retry", `round ${data.round} failed — ${data.message}`);
+          clogBoth(data.date,
+            `${data.date} failed round ${data.round}, queued for the next round.`,
+            `Round ${data.round} failed: ${data.message}`);
+        }
+      }
+      else if (data.type === "error") {
+        clog(ORCH, `ERROR: ${data.message}`, "error");
+        processStepTitle.textContent = "Constellation Run failed";
+        if (constellationSse) { constellationSse.close(); constellationSse = null; }
+      }
+      else if (data.type === "complete") {
+        if (constellationSse) { constellationSse.close(); constellationSse = null; }
+        const summary = data.summary || { succeeded: [], failed: [], skipped: [], rounds: 3 };
+        clog(ORCH, data.message, summary.failed.length ? "info" : "success");
+        (summary.skipped || []).forEach(d => setDateState(d, "skipped", "stopped before this day started"));
+        processBarFill.style.width = "100%";
+        processPercent.textContent = "100%";
+        processStepTitle.textContent = "Constellation Run complete";
+        appState.constellationSummary = summary;
+        setTimeout(() => showConstellationFinish(summary), 900);
+      }
+    });
+
+    constellationSse.onerror = () => {
+      if (constellationSse) { constellationSse.close(); constellationSse = null; }
+      clog(ORCH, "The run stream dropped. Days that already landed stayed saved — relaunch to pick up the rest.", "error");
+    };
+  }
+
+  // --- Step 4 in run mode: finish every day that landed --------------------
+
+  function setSuccessPanelMode(mode) {
+    const constellation = mode === "constellation";
+    if (successStats) successStats.classList.toggle("hidden", constellation);
+    if (cleanupSection) cleanupSection.classList.toggle("hidden", constellation);
+    if (constellationFinish) constellationFinish.classList.toggle("hidden", !constellation);
+    if (!constellation) {
+      if (successTitle) successTitle.textContent = successTitleDefault;
+      if (successDesc) successDesc.innerHTML = successDescDefault;
+    }
+  }
+
+  function showConstellationFinish(summary) {
+    const landed = summary.succeeded || [];
+    const failed = summary.failed || [];
+
+    const skipped = summary.skipped || [];
+
+    if (successTitle) {
+      successTitle.textContent = summary.cancelled
+        ? "Constellation Run stopped"
+        : failed.length === 0
+          ? "Constellation Run complete!"
+          : "Constellation Run finished with gaps";
+    }
+    if (successDesc) {
+      const skippedNote = skipped.length
+        ? ` ${skipped.length} day${skipped.length === 1 ? "" : "s"} never started — relaunch to pick ${skipped.length === 1 ? "it" : "them"} up.`
+        : "";
+      successDesc.textContent = (failed.length === 0
+        ? `${landed.length} day${landed.length === 1 ? "" : "s"} transcribed and waiting as drafts. Finish them all here, or review them one at a time from the home screen.`
+        : `${landed.length} day${landed.length === 1 ? "" : "s"} landed; ${failed.length} did not. The days that landed sit ready below — the rest kept every batch they had already paid for, so a relaunch resumes rather than restarts.`
+      ) + skippedNote;
+    }
+
+    if (cfinishDesc) {
+      cfinishDesc.innerHTML = landed.length > 0
+        ? `Write each landed day to <code>output/YYYY-MM-DD.md</code> and move its raw screenshots into <code>archive/</code> — the whole run in one pass.`
+        : `Nothing landed this run, so there is nothing to finish.`;
+    }
+
+    if (cfinishList) {
+      cfinishList.innerHTML = "";
+      landed.forEach(date => {
+        const row = document.createElement("div");
+        row.className = "cfinish-row is-ok";
+        row.dataset.date = date;
+        const state = appState.constellationStates[date] || {};
+        row.innerHTML = `
+          <span class="cfinish-mark">✓</span>
+          <span class="cfinish-date">${date}</span>
+          <span class="cfinish-meta">${state.detail || "draft ready"}</span>
+        `;
+        cfinishList.appendChild(row);
+      });
+      failed.forEach(f => {
+        const row = document.createElement("div");
+        row.className = "cfinish-row is-bad";
+        row.innerHTML = `
+          <span class="cfinish-mark">✕</span>
+          <span class="cfinish-date">${f.date}</span>
+          <span class="cfinish-meta">${f.fatal ? f.message : `failed all ${summary.rounds} rounds — try again later`}</span>
+        `;
+        cfinishList.appendChild(row);
+      });
+    }
+
+    if (cfinishActions) cfinishActions.classList.remove("hidden");
+    if (cfinishProgress) cfinishProgress.classList.add("hidden");
+    if (cfinishDone) cfinishDone.classList.add("hidden");
+    if (btnCfinishArchive) btnCfinishArchive.disabled = landed.length === 0;
+    if (btnCfinishKeep) btnCfinishKeep.disabled = landed.length === 0;
+
+    setSuccessPanelMode("constellation");
+    if (constellationBoardCard) constellationBoardCard.classList.add("hidden");
+    if (terminalScope) terminalScope.classList.add("hidden");
+    setStepActive(stepSuccess, panelSuccess);
+  }
+
+  function runConstellationFinish(mode) {
+    const summary = appState.constellationSummary;
+    if (!summary || !summary.succeeded.length) return;
+    const dates = summary.succeeded;
+
+    if (mode !== "keep") {
+      const verb = "move into archive/";
+      if (!confirm(`Finalize ${dates.length} day${dates.length === 1 ? "" : "s"} into their notes and ${verb} their raw screenshots?`)) return;
+    }
+
+    if (cfinishActions) cfinishActions.classList.add("hidden");
+    if (cfinishDone) cfinishDone.classList.add("hidden");
+    if (cfinishProgress) cfinishProgress.classList.remove("hidden");
+    if (cfinishProgressBar) cfinishProgressBar.style.width = "0%";
+    if (cfinishProgressLabel) cfinishProgressLabel.textContent = "Writing notes…";
+    if (cfinishProgressCount) cfinishProgressCount.textContent = `0 / ${dates.length}`;
+
+    if (constellationFinishSse) { constellationFinishSse.close(); constellationFinishSse = null; }
+    constellationFinishSse = new EventSource(
+      `/api/constellation-finish-stream?dates=${encodeURIComponent(dates.join(","))}&mode=${mode}`);
+
+    constellationFinishSse.addEventListener("message", (e) => {
+      const data = JSON.parse(e.data);
+
+      if (data.type === "date-finished" || data.type === "date-problem") {
+        if (cfinishProgressBar && data.value !== undefined) cfinishProgressBar.style.width = `${data.value}%`;
+        if (cfinishProgressLabel) cfinishProgressLabel.textContent = data.message;
+        if (cfinishProgressCount) cfinishProgressCount.textContent = `${data.index} / ${data.total}`;
+        const row = cfinishList && cfinishList.querySelector(`[data-date="${data.date}"]`);
+        if (row) {
+          const ok = data.type === "date-finished";
+          row.className = `cfinish-row ${ok ? "is-ok" : "is-bad"}`;
+          row.querySelector(".cfinish-mark").textContent = ok ? "✓" : "✕";
+          row.querySelector(".cfinish-meta").textContent = ok
+            ? (mode === "keep" ? "note written" : `note written · ${data.cleared} screenshots cleared`)
+            : data.error;
+        }
+      }
+      else if (data.type === "complete") {
+        constellationFinishSse.close(); constellationFinishSse = null;
+        if (cfinishProgress) cfinishProgress.classList.add("hidden");
+        if (cfinishDone) {
+          cfinishDone.classList.remove("hidden");
+          cfinishDone.innerHTML = mode === "keep"
+            ? `✓ ${data.message} The raw screenshots stayed in the input folder.`
+            : `✓ ${data.message} Cleared batches now sit in the recently-archived strip on the home screen.`;
+        }
+        loadStatus();
+      }
+      else if (data.type === "error") {
+        constellationFinishSse.close(); constellationFinishSse = null;
+        if (cfinishProgress) cfinishProgress.classList.add("hidden");
+        if (cfinishActions) cfinishActions.classList.remove("hidden");
+        alert(`Bulk finish failed: ${data.message}`);
+      }
+    });
+
+    constellationFinishSse.onerror = () => {
+      if (constellationFinishSse) { constellationFinishSse.close(); constellationFinishSse = null; }
+      if (cfinishProgress) cfinishProgress.classList.add("hidden");
+      if (cfinishActions) cfinishActions.classList.remove("hidden");
+    };
+  }
+
   function setupEventListeners() {
     // Click listeners are added dynamically during card rendering
   }
+
+  setupConstellation();
 
 });

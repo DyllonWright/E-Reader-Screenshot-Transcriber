@@ -156,7 +156,77 @@
 
             <!-- Active batch list selector -->
             <div class="form-group select-date-group">
-              <label>Select Date Batch to Process</label>
+              <div class="select-date-header">
+                <label id="batch-list-label">Select Date Batch to Process</label>
+
+                <!-- Constellation Run: off by default, with progressive-disclosure help -->
+                <div class="constellation-switch-wrap">
+                  <div class="help-wrap" id="constellation-help-wrap">
+                    <button type="button" id="btn-constellation-help" class="help-dot"
+                            aria-label="What does a Constellation Run do?" aria-expanded="false">?</button>
+                    <div class="help-popover" id="constellation-help" role="dialog" aria-label="Constellation Run">
+                      <div class="help-popover-arrow" aria-hidden="true"></div>
+                      <h4 class="help-title">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                          <circle cx="5" cy="18" r="2"></circle>
+                          <circle cx="11" cy="7" r="2"></circle>
+                          <circle cx="19" cy="14" r="2"></circle>
+                          <path d="M6.6 16.6 9.8 8.9M12.7 8.4l4.9 4.4"></path>
+                        </svg>
+                        Constellation Run
+                      </h4>
+                      <p class="help-lede">Transcribes many text-only days at once.</p>
+                      <dl class="help-list">
+                        <dt>Takes</dt>
+                        <dd>Days reading <b>Ready</b> with zero illustrations.</dd>
+
+                        <dt>Skips</dt>
+                        <dd>Image days, existing drafts, days still analyzing. Each card says which.</dd>
+
+                        <dt>Paces</dt>
+                        <dd>4 days in flight · 12s between calls (the 5/min ceiling).</dd>
+
+                        <dt>Retries</dt>
+                        <dd>10 min patience per attempt × 3 rounds, then <em>try again later</em>.
+                            One day failing costs the others nothing.</dd>
+
+                        <dt>Banks</dt>
+                        <dd>Each finished 50-page batch hits disk as it lands — a retry resumes,
+                            never re-bills.</dd>
+
+                        <dt>Ends</dt>
+                        <dd>One screen finalizes and archives every day that landed.</dd>
+                      </dl>
+                    </div>
+                  </div>
+
+                  <label class="switch" for="toggle-constellation" title="Queue many text-only days and run them in parallel">
+                    <input type="checkbox" id="toggle-constellation">
+                    <span class="switch-track"><span class="switch-thumb"></span></span>
+                    <span class="switch-label">Constellation Run</span>
+                  </label>
+                </div>
+              </div>
+
+              <!-- Multi-select control strip (only while the switch reads on) -->
+              <div id="constellation-bar" class="constellation-bar hidden">
+                <div class="cbar-row">
+                  <button type="button" id="btn-constellation-all" class="btn btn-secondary btn-small">Select all</button>
+                  <button type="button" id="btn-constellation-none" class="btn btn-secondary btn-small">Clear</button>
+                  <span class="cbar-count" id="constellation-count">0 of 0 text-only days picked</span>
+                </div>
+                <button type="button" id="btn-constellation-launch" class="btn btn-primary btn-full" disabled>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="cbar-icon">
+                    <circle cx="5" cy="18" r="2"></circle>
+                    <circle cx="11" cy="7" r="2"></circle>
+                    <circle cx="19" cy="14" r="2"></circle>
+                    <path d="M6.6 16.6 9.8 8.9M12.7 8.4l4.9 4.4"></path>
+                  </svg>
+                  <span id="constellation-launch-label">Launch Constellation Run</span>
+                </button>
+                <p class="cbar-note">Text-only days only · 4 in flight · 12s apart · 3 rounds before it gives up</p>
+              </div>
+
               <div id="batch-list-container" class="batch-list-container">
                 <div class="batch-loading-placeholder">Scanning screenshots batch directories...</div>
               </div>
@@ -240,8 +310,20 @@
             </form>
           </div>
 
-          <!-- Right Column: Illustration Metadata Injector -->
+          <!-- Right Column: the Go button, then the illustration metadata injector -->
           <div class="card glass-card scroll-container">
+
+            <!-- Its own segment, at the top. The illustration list below spills
+                 downward as a batch grows, and it used to push this button a
+                 screen and a half past the fold. -->
+            <div class="action-header">
+              <button id="btn-start-processing" class="btn btn-primary btn-large btn-full" disabled>
+                Run AI Transcription & Extractor
+              </button>
+            </div>
+
+            <hr class="card-divider">
+
             <h2 class="section-title">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="title-icon">
                 <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
@@ -250,18 +332,13 @@
               </svg>
               Illustration Context Helpers
             </h2>
+
             <p class="section-desc">We found these dedicated full-screen illustrations in your batch. Type optional descriptors or context details to ensure Gemini names them with precision.</p>
 
             <div id="illustration-helpers-list" class="illustrations-config-list">
               <div class="empty-illustrations">
                 <p>Select a date batch or upload screenshots to identify illustrations.</p>
               </div>
-            </div>
-
-            <div class="action-footer">
-              <button id="btn-start-processing" class="btn btn-primary btn-large btn-full" disabled>
-                Run AI Transcription & Extractor
-              </button>
             </div>
           </div>
 
@@ -270,6 +347,28 @@
 
       <!-- STEP 2: PROCESSING RUN LOGS -->
       <section id="panel-process" class="panel">
+        <!-- Per-day board, shown only during a Constellation Run -->
+        <div class="card glass-card constellation-board-card hidden" id="constellation-board-card">
+          <div class="cboard-header">
+            <h2 class="section-title">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="title-icon">
+                <circle cx="5" cy="18" r="2"></circle>
+                <circle cx="11" cy="7" r="2"></circle>
+                <circle cx="19" cy="14" r="2"></circle>
+                <path d="M6.6 16.6 9.8 8.9M12.7 8.4l4.9 4.4"></path>
+              </svg>
+              Constellation Run
+            </h2>
+            <span class="cboard-round" id="constellation-round">Round 1 of 3</span>
+          </div>
+          <p class="cboard-hint">Orchestrator view. Click a day to open its own console.</p>
+          <div class="cboard-grid" id="constellation-board"></div>
+          <div class="cboard-footer">
+            <span class="cboard-tally" id="constellation-tally">0 landed · 0 in flight · 0 waiting</span>
+            <button type="button" id="btn-constellation-abort" class="btn btn-ghost btn-small">Stop after the days in flight</button>
+          </div>
+        </div>
+
         <div class="card glass-card log-panel-card">
           <div class="logs-header">
             <h2 class="section-title">
@@ -299,6 +398,13 @@
                 <span class="t-btn green"></span>
               </div>
               <div class="terminal-title">Evie Transcribe Engine console</div>
+              <!-- Scope switcher, shown only during a Constellation Run: the
+                   console follows the orchestrator until a board tile above
+                   expands one day into its own output. -->
+              <div class="terminal-scope hidden" id="terminal-scope">
+                <button type="button" id="btn-log-all" class="log-scope-chip is-active">Orchestrator</button>
+                <span class="log-scope-current" id="log-scope-current"></span>
+              </div>
             </div>
             <div class="terminal-body" id="terminal-logs">
               <p class="log-info">[Transcribe Console Initialized]</p>
@@ -361,6 +467,53 @@
               <div class="stat-item" id="success-img-folder-item">
                 <span class="label">Cropped Images Subdir:</span>
                 <span class="value" id="success-output-img-folder">2026-05-29 Extracted Images/</span>
+              </div>
+            </div>
+
+            <!-- Constellation Run ending: finalize + archive every day that landed -->
+            <div class="cleanup-section constellation-finish hidden" id="constellation-finish">
+              <div class="cleanup-heading">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="5" cy="18" r="2"></circle>
+                  <circle cx="11" cy="7" r="2"></circle>
+                  <circle cx="19" cy="14" r="2"></circle>
+                  <path d="M6.6 16.6 9.8 8.9M12.7 8.4l4.9 4.4"></path>
+                </svg>
+                <span>Finish the whole run</span>
+              </div>
+              <p class="cleanup-desc" id="cfinish-desc">
+                Write every landed day to its note and clear its raw screenshots — in one pass.
+              </p>
+
+              <div class="cfinish-list" id="cfinish-list"></div>
+
+              <div class="cfinish-progress hidden" id="cfinish-progress">
+                <div class="cleanup-progress-row">
+                  <span id="cfinish-progress-label">Working…</span>
+                  <span id="cfinish-progress-count"></span>
+                </div>
+                <div class="progress-bar-bg">
+                  <div class="progress-bar-fill progress-bar-animated" id="cfinish-progress-bar" style="width: 0%;"></div>
+                </div>
+              </div>
+
+              <div class="cleanup-done hidden" id="cfinish-done"></div>
+
+              <div class="cleanup-actions" id="cfinish-actions">
+                <button id="btn-cfinish-archive" class="btn btn-primary btn-icon-left">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <polyline points="20 6 9 17 4 12"></polyline>
+                  </svg>
+                  Mark all finished &amp; archive
+                </button>
+                <button id="btn-cfinish-keep" class="btn btn-secondary btn-icon-left" title="Write the notes but leave the raw screenshots in the input folder">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                    <polyline points="14 2 14 8 20 8"></polyline>
+                  </svg>
+                  Write notes, keep screenshots
+                </button>
+                <button id="btn-cfinish-skip" class="btn btn-ghost">Review them one by one instead</button>
               </div>
             </div>
 

@@ -21,6 +21,7 @@ Both modes share the same core processing logic. The GUI server re-implements th
 /
 ├── gui/
 │   ├── server.js           Express backend (all API endpoints + pipeline execution)
+│   ├── lib/                Key ring, retry patience, pacing, Constellation scheduler
 │   └── public/
 │       ├── index.html      HTML structure — 4-step stepper SPA
 │       ├── style.css       All styling — CSS variables, glassmorphic dark theme
@@ -136,6 +137,8 @@ Contains the same algorithms (fuzzRatio, findOverlapFuzzy, checkHeaderColors, ge
 | `GET` | `/api/process-stream` | SSE stream: full OCR → naming → dedup → Gemini text pipeline for a date |
 | `POST` | `/api/finalize` | Crop illustrations, replace placeholders, write MD and image files |
 | `GET` | `/api/archive-stream` | SSE stream: after finalize, move a date's raw screenshots to `archive/<date>/` (`mode=archive`) or send them to the Recycle Bin (`mode=delete`); stamps the pipeline cache `status: "archived"` |
+| `GET` | `/api/constellation-stream` | SSE stream: run Step 2 for many **text-only** dates at once (`?dates=a,b,c`, optional `&concurrency=1..8`). See **Constellation Run** below |
+| `GET` | `/api/constellation-finish-stream` | SSE stream: finalize each landed date's draft into its note, then clear its screenshots (`?dates=a,b,c&mode=archive\|delete\|keep`) |
 | `POST` | `/api/open-explorer` | Run `explorer.exe` pointing to `output/`, `input` (screenshots), or `archive` per `{target}` |
 | `GET` | `/api/gemini-stats` | Fetch Gemini API response times, model specs, and token usage aggregated by 24hr UTC windows |
 | `POST` | `/api/clear-gemini-stats` | Reset recorded Gemini stats history (`gemini_stats.json`) |
@@ -206,6 +209,77 @@ purely decorative (`pointer-events: none`) and freezes under `prefers-reduced-mo
 **Status palette classes** (Step 1 batch cards): `.batch-status-ocr_active` (cyan, pulsing),
 `.batch-status-ocr_done` (green — Ready/go), `.batch-status-paused` (amber),
 `.batch-status-completed` (violet — Finalized), `.batch-status-archived` (slate).
+
+---
+
+## Constellation Run
+
+Added 2026-08-27, after Gemini's 503 rate made a serial backlog painful: one day
+at a time meant ten minutes of silence per day before a failure surfaced.
+
+**Switch reads OFF by default.** Step 1's batch header carries a toggle plus a
+`?` popover (progressive disclosure — hover reveals, click pins). Turning it on
+converts the batch cards into a multi-select.
+
+### What qualifies
+
+`constellationVerdict()` in `gui/server.js` owns the rule, and `/api/status`
+ships its answer per date as `constellationEligible` / `constellationReason`
+alongside `textCount` / `imageCount` / `pendingCount`. A date qualifies only when
+it reads `ocr_done` **and holds zero illustrations**.
+
+| condition | verdict |
+|---|---|
+| pending OCR / `ocr_active` | skipped — "still analyzing" |
+| `imageCount > 0` | skipped — "N illustrations to crop" |
+| `paused` | skipped — "draft already waiting" |
+| `completed` | skipped — "already finalized" |
+| `ocr_done`, zero images | **eligible** |
+
+Illustrations want names and crop boxes chosen by a person, and an unattended run
+over thirty days cannot stop halfway to ask about one. A loose image day never
+blocks the text days behind it — the run steps over it and says why, on the card.
+`transcribeTextOnlyDate` re-checks against the OCR cache rather than trusting the
+browser, since a page open for an hour holds an hour-old answer.
+
+### The scheduler (`gui/lib/constellation.js`)
+
+Deliberately knows nothing about Gemini, OCR, or the filesystem — it takes dates
+plus a `runOne(date, round)` and owns three decisions:
+
+| decision | default | why |
+|---|---|---|
+| how many run at once | `maxInFlight: 4` | `pace.reserve()` already spaces every call 12s apart globally, so this governs how many REPLIES the run waits on concurrently — how much work one 503 can stall |
+| what happens on a rejection | queue for the next round | each attempt already carries the 10-minute patience budget from `geminiRetry` |
+| when to stop | `rounds: 3` | three rounds ≈ 30 minutes, then "failed all 3 rounds, try again later" |
+
+An error carrying `noRetry` (set by `markFatal`) skips the remaining rounds:
+a 400, a safety block, an empty ring, or a day holding illustrations answers the
+same on round 3 as on round 1.
+
+Because the 12s pace gate serializes call STARTS regardless of caller, running
+four days concurrently never raises the request rate — it only overlaps the
+waiting. `.pipeline_cache/<date>.partial.json` still banks each finished 50-page
+batch, so a retry round resumes rather than re-billing.
+
+### Step 2 in run mode
+
+The console shows the **orchestrator only** — rounds opening and closing, days
+starting, landing, giving up. Four days of Gemini chatter interleaved in one
+scroll reads as noise. Per-day output records as it arrives into
+`appState.constellationLogs[date]`, and a board tile expands that day into the
+same terminal (the board doubles as the tab strip; `is-viewing` marks the open
+one). An error logged on an unwatched day marks its tile with a dot.
+
+### Step 4 in run mode
+
+`showConstellationFinish()` swaps the single-batch cleanup for a run list, then
+one **Mark all finished & archive** press drives
+`/api/constellation-finish-stream`: per date it calls `finalizeBatch()` (the same
+function `POST /api/finalize` calls — extracted so the bulk path cannot drift
+from the single one) and then `archiveBatch()`. `mode=keep` writes the notes and
+leaves the screenshots. A date already stamped `completed` skips the finalize and
+goes straight to cleanup, so a repeat press cannot double-append a note.
 
 ---
 
@@ -306,10 +380,13 @@ zero API calls. The file gets deleted once the whole run lands.
 
 ### Tests
 
-`npm test` — 106 assertions across `gui/lib/__tests__/`, no network and no real
+`npm test` — 171 assertions across `gui/lib/__tests__/`, no network and no real
 `.env`. `retryLoop.test.js` stubs the SDK and the clock, so ten minutes of
 patience costs no wall time, and drives the loop through a 503 spike, a dry key,
 a revoked key, a ring gone dry, and an unusable reply.
+`constellation.test.js` drives the parallel scheduler through a day that 503s
+its way to a later round, a fatal that skips the remaining rounds, a concurrency
+cap, and a cancelled run.
 
 ---
 

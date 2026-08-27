@@ -5,7 +5,7 @@
   "main": "index.js",
   "scripts": {
     "start": "node gui/server.js",
-    "test": "node gui/lib/__tests__/keyRing.test.js && node gui/lib/__tests__/retryLoop.test.js"
+    "test": "node gui/lib/__tests__/keyRing.test.js && node gui/lib/__tests__/retryLoop.test.js && node gui/lib/__tests__/constellation.test.js"
   },
   "keywords": [],
   "author": "",

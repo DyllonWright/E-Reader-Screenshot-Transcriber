@@ -27,3 +27,18 @@ and those three own decisions that used to sit conflated in one retry loop.
   keys. This is a public repo.
 - `npm test` runs `gui/lib/__tests__/` — no network, no real `.env`, stubbed
   clock. Run it after touching anything under `gui/lib/`.
+
+## Constellation Run
+
+The Step 1 toggle (off by default) that transcribes many **text-only** days at
+once — 4 in flight, the same 12s pace gate, 3 rounds before it gives up. Days
+holding illustrations get stepped over, never blocked on.
+
+`gui/lib/constellation.js` holds the scheduler and nothing else: it takes a
+`runOne(date, round)` and owns concurrency, retry rounds, and cancellation, so
+the tests drive thirty minutes of patience in milliseconds. The Gemini half
+lives in `transcribeTextOnlyDate` in `gui/server.js`.
+
+`finalizeBatch()` and `archiveBatch()` back BOTH the single-batch endpoints and
+the bulk finish. Change the single path and the bulk path follows — keep it that
+way rather than writing a second copy.
