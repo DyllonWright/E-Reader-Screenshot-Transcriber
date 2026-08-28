@@ -154,6 +154,21 @@
               </div>
             </div>
 
+            <!-- Model outage banner: shown only once several keys agree the
+                 endpoint has stopped answering, so a person about to launch a
+                 run learns it here rather than from a run that fails silently. -->
+            <div id="model-health-banner" class="model-health hidden">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="mh-icon">
+                <path d="M18.36 6.64A9 9 0 1 1 5.64 6.64"></path>
+                <line x1="12" y1="2" x2="12" y2="12"></line>
+              </svg>
+              <div class="mh-text">
+                <b class="mh-title" id="mh-title">Gemini stopped answering</b>
+                <span class="mh-detail" id="mh-detail"></span>
+              </div>
+              <button type="button" id="btn-reset-breaker" class="btn btn-secondary btn-small">Check now</button>
+            </div>
+
             <!-- Active batch list selector -->
             <div class="form-group select-date-group">
               <div class="select-date-header">

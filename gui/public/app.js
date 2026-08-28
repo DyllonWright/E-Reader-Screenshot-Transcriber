@@ -779,6 +779,7 @@ document.addEventListener("DOMContentLoaded", () => {
       // works". The server now sends only the summary, so the full list is
       // not in the page, the JSON, or a screenshot of either.
       renderKeyStatus(data.apiKeyPresent ? data.keyRing : null);
+      renderModelHealth(data.modelHealth);
  
       // Handle Background OCR Progress Heartbeat Widget
       const ocrCard = document.getElementById("ocr-progress-card");
@@ -2968,8 +2969,60 @@ document.addEventListener("DOMContentLoaded", () => {
     };
   }
 
+  /**
+   * Show the model banner only when the chain has something to report.
+   *
+   * Silence means the primary answers, which needs no words. A stepped-past
+   * model reads amber — the run continues on a fallback — and only a chain with
+   * nowhere left to go reads red.
+   */
+  function renderModelHealth(health) {
+    const banner = document.getElementById("model-health-banner");
+    if (!banner || !health) return;
+
+    const stepped = (health.models || []).filter(m => m.blocked).map(m => m.model);
+    const allDown = !health.active;
+
+    if (stepped.length === 0 && !allDown) {
+      banner.classList.add("hidden");
+      return;
+    }
+
+    const title = document.getElementById("mh-title");
+    const detail = document.getElementById("mh-detail");
+    banner.classList.remove("hidden");
+    banner.classList.toggle("is-down", allDown);
+
+    if (allDown) {
+      title.textContent = "Gemini stopped answering";
+      detail.textContent = `Every model tried (${(health.models || []).map(m => m.model).join(", ")}) returned errors across several keys. Runs will refuse rather than spend ten minutes each discovering it again.`;
+    } else {
+      title.textContent = `Running on ${health.active}`;
+      detail.textContent = `Stepped past ${stepped.join(", ")}. The chain returns to ${health.primary} on its own once it answers again.`;
+    }
+  }
+
   function setupEventListeners() {
-    // Click listeners are added dynamically during card rendering
+    const btnResetBreaker = document.getElementById("btn-reset-breaker");
+    if (btnResetBreaker) {
+      btnResetBreaker.addEventListener("click", async () => {
+        btnResetBreaker.disabled = true;
+        btnResetBreaker.textContent = "Checking…";
+        try {
+          await fetch("/api/reset-model-breaker", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ rediscover: true })
+          });
+          await loadStatus();
+        } catch (err) {
+          console.error("Model check failed:", err);
+        } finally {
+          btnResetBreaker.disabled = false;
+          btnResetBreaker.textContent = "Check now";
+        }
+      });
+    }
   }
 
   setupConstellation();

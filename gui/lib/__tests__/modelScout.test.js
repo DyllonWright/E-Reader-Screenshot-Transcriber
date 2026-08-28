@@ -1,0 +1,195 @@
+// Tests for model discovery, ranking, and the ModelChain fallback.
+//
+// The roster below is the REAL one `models.list` returned on 2026-08-27, so the
+// ranking gets exercised against the names Google actually shipped rather than
+// against a tidy invention.
+"use strict";
+
+const { rankModels, discoverChain, cacheIsFresh } = require("../modelScout");
+const { ModelChain } = require("../geminiBreaker");
+
+let pass = 0;
+let fail = 0;
+function ok(label, condition, detail) {
+  if (condition) {
+    pass++;
+    console.log(`  ok   ${label}`);
+  } else {
+    fail++;
+    console.log(`  FAIL ${label}${detail !== undefined ? ` — ${JSON.stringify(detail)}` : ""}`);
+  }
+}
+
+const ROSTER_2026_08_27 = [
+  "models/deep-research-pro-preview-12-2025",
+  "models/gemini-2.5-flash",
+  "models/gemini-2.5-flash-lite",
+  "models/gemini-2.5-pro",
+  "models/gemini-3-flash-preview",
+  "models/gemini-3.1-flash-lite",
+  "models/gemini-3.1-flash-lite-preview",
+  "models/gemini-3.1-pro-preview",
+  "models/gemini-3.5-flash",
+  "models/gemini-3.5-flash-lite",
+  "models/gemini-3.6-flash",
+  "models/gemini-3.7-flash",
+  "models/gemini-flash-latest",
+  "models/gemini-flash-lite-latest",
+  "models/gemini-omni-1.1-flash",
+  "models/gemini-pro-latest",
+  "models/nano-banana-pro-preview",
+  "models/lyria-3-pro-preview",
+];
+
+(async () => {
+
+console.log("\n== ranking the real 2026-08-27 roster ==");
+{
+  const ranked = rankModels(ROSTER_2026_08_27);
+  ok("newest first", ranked[0] === "gemini-3.7-flash", ranked[0]);
+  ok("then 3.6", ranked[1] === "gemini-3.6-flash", ranked[1]);
+  ok("full flash beats lite at the same version",
+    ranked.indexOf("gemini-3.5-flash") < ranked.indexOf("gemini-3.5-flash-lite"), ranked);
+  ok("drops preview builds", !ranked.some(n => /preview/.test(n)), ranked);
+  ok("drops the alias — the caller heads the chain with it",
+    !ranked.includes("gemini-flash-latest"), ranked);
+  ok("drops pro (different tier and quota)", !ranked.some(n => /pro/.test(n)), ranked);
+  ok("drops omni / banana / lyria / deep-research",
+    !ranked.some(n => /omni|banana|lyria|research/.test(n)), ranked);
+  ok("keeps the withdrawn 2.5 in the ranking (the PROBE removes it, not the name)",
+    ranked.includes("gemini-2.5-flash"), ranked);
+}
+
+console.log("\n== an empty or junk roster ranks to nothing, never throws ==");
+{
+  ok("empty", rankModels([]).length === 0);
+  ok("null", rankModels(null).length === 0);
+  ok("junk names", rankModels(["", "whatever", "models/palm-2"]).length === 0);
+}
+
+console.log("\n== discovery probes and keeps only what answered ==");
+{
+  const probed = [];
+  // Exactly what the live probe measured that evening.
+  const REAL = {
+    "gemini-3.7-flash": { ok: false, status: 429, ms: 170 },
+    "gemini-3.6-flash": { ok: true, status: 200, ms: 1072 },
+    "gemini-3.5-flash": { ok: false, status: 503, ms: 4513 },
+    "gemini-2.5-flash": { ok: false, status: 404, ms: 131 },
+    // Not probed live that evening; included so the fixture covers every
+    // candidate the ranking actually surfaces, and so the kept chain has the
+    // depth a fallback needs.
+    "gemini-3.5-flash-lite": { ok: true, status: 200, ms: 800 },
+  };
+  const out = await discoverChain({
+    listModels: async () => ROSTER_2026_08_27,
+    probe: async (m) => { probed.push(m); return REAL[m] || { ok: true, status: 200, ms: 900 }; },
+    readCache: () => null,
+    writeCache: () => {},
+  }, { limit: 4, now: 1000 });
+
+  ok("probed the top 4 only", probed.length === 4, probed);
+  ok("probed newest-first", probed[0] === "gemini-3.7-flash", probed);
+  ok("kept only the models that answered",
+    out.chain.join(",") === "gemini-3.6-flash,gemini-3.5-flash-lite", out.chain);
+  ok("kept them in rank order", out.chain[0] === "gemini-3.6-flash", out.chain);
+  ok("dropped the 429 (present but outside this tier)", !out.chain.includes("gemini-3.7-flash"));
+  ok("dropped the 404 (withdrawn)", !out.chain.includes("gemini-2.5-flash"));
+  ok("recorded every verdict for the log", out.checked.length === 4, out.checked.length);
+  ok("not from cache", out.cached === false);
+}
+
+console.log("\n== a fresh cache spends no requests at all ==");
+{
+  let probes = 0;
+  let listed = 0;
+  const cache = { checkedAt: 5000, chain: ["gemini-3.6-flash"], checked: [] };
+  const out = await discoverChain({
+    listModels: async () => { listed++; return ROSTER_2026_08_27; },
+    probe: async () => { probes++; return { ok: true, status: 200, ms: 1 }; },
+    readCache: () => cache,
+    writeCache: () => {},
+  }, { now: 5000 + 1000, ttlMs: 60000 });
+
+  ok("no listing", listed === 0);
+  ok("no probes", probes === 0);
+  ok("served the cached chain", out.chain.join(",") === "gemini-3.6-flash", out.chain);
+  ok("says it came from cache", out.cached === true);
+}
+
+console.log("\n== a stale cache gets re-probed ==");
+{
+  let probes = 0;
+  const out = await discoverChain({
+    listModels: async () => ROSTER_2026_08_27,
+    probe: async () => { probes++; return { ok: true, status: 200, ms: 1 }; },
+    readCache: () => ({ checkedAt: 0, chain: ["old-model"], checked: [] }),
+    writeCache: () => {},
+  }, { now: 99999999, ttlMs: 1000, limit: 2 });
+  ok("re-probed", probes === 2, probes);
+  ok("replaced the stale chain", !out.chain.includes("old-model"), out.chain);
+  ok("cacheIsFresh agrees it was stale",
+    cacheIsFresh({ checkedAt: 0, chain: ["x"] }, 99999999, 1000) === false);
+}
+
+console.log("\n== a listing outage falls back to the stale cache rather than to nothing ==");
+{
+  const out = await discoverChain({
+    listModels: async () => { throw new Error("network down"); },
+    probe: async () => ({ ok: true, status: 200, ms: 1 }),
+    readCache: () => ({ checkedAt: 0, chain: ["gemini-3.6-flash"], checked: [] }),
+    writeCache: () => {},
+  }, { now: 99999999, ttlMs: 1000 });
+  ok("kept the last known-good chain", out.chain.join(",") === "gemini-3.6-flash", out.chain);
+}
+
+console.log("\n== ModelChain: the alias leads, and gets stepped past when it trips ==");
+{
+  let clock = 0;
+  const chain = new ModelChain({
+    models: ["gemini-flash-latest", "gemini-3.6-flash"],
+    breakerOptions: { failureThreshold: 6, distinctKeys: 3, cooldownMs: 120000 },
+    now: () => clock
+  });
+  ok("starts on the alias", chain.current() === "gemini-flash-latest", chain.current());
+
+  // The alias saturates: six failures across three keys.
+  ["a", "b", "c"].forEach(k => { chain.observeFailure(k, 503, "gemini-flash-latest"); chain.observeFailure(k, 503, "gemini-flash-latest"); });
+  ok("steps past it to the fallback", chain.current() === "gemini-3.6-flash", chain.current());
+  ok("not blocked — a fallback still answers", chain.blocked() === false);
+  ok("names what it stepped past", /Stepped past gemini-flash-latest/.test(chain.describe()), chain.describe());
+
+  // The fallback works, so the chain keeps serving.
+  chain.observeSuccess("gemini-3.6-flash");
+  ok("still on the fallback while the alias cools", chain.current() === "gemini-3.6-flash");
+
+  // Cooldown elapses: the alias gets its probe back, unprompted.
+  clock += 120000;
+  ok("returns to the alias on its own", chain.current() === "gemini-flash-latest", chain.current());
+  chain.observeSuccess("gemini-flash-latest");
+  ok("and stays there once it answers", chain.current() === "gemini-flash-latest");
+  ok("describes normal service again", /answering normally/.test(chain.describe()), chain.describe());
+}
+
+console.log("\n== ModelChain: every model down means blocked ==");
+{
+  let clock = 0;
+  const chain = new ModelChain({
+    models: ["m1", "m2"],
+    breakerOptions: { failureThreshold: 6, distinctKeys: 3, cooldownMs: 120000 },
+    now: () => clock
+  });
+  ["a","b","c"].forEach(k => { chain.observeFailure(k, 503, "m1"); chain.observeFailure(k, 503, "m1"); });
+  ["a","b","c"].forEach(k => { chain.observeFailure(k, 503, "m2"); chain.observeFailure(k, 503, "m2"); });
+  ok("no model left", chain.current() === null);
+  ok("blocked", chain.blocked() === true);
+  ok("says so plainly", /Every model in the chain stopped answering/.test(chain.describe()), chain.describe());
+  ok("report lists every model's state", chain.report().models.length === 2);
+
+  chain.reset();
+  ok("reset brings the primary back", chain.current() === "m1", chain.current());
+}
+
+console.log(`\n${pass} passed, ${fail} failed\n`);
+process.exit(fail ? 1 : 0);
+})();

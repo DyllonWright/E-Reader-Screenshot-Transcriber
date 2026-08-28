@@ -14,7 +14,10 @@ const { Pace } = require("./gui/lib/geminiPace");
 // The same three modules the GUI runs on. A policy spelled twice drifts, and
 // this repo has the receipts: the 30-second back-off they replace lived here
 // AND in `gui/server.js`, identical and identically wrong.
-const MODEL_NAME = "gemini-flash-latest";
+// The alias, matching `PRIMARY_MODEL` in `gui/server.js`. The GUI carries a
+// discovered fallback chain behind it; this legacy CLI does not, so a bad day
+// for the alias wants `GEMINI_MODEL=` set in `.env` for the length of the run.
+const MODEL_NAME = process.env.GEMINI_MODEL || "gemini-flash-latest";
 const keys = new KeyRing({
   filePath: defaultRingPath(path.join(__dirname, ".env")),
   log: (message) => console.log(`  🔑 ${message}`),

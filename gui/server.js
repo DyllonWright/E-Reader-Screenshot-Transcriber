@@ -11,6 +11,8 @@ const { KeyRing, fingerprint, defaultRingPath, scrubSecrets } = require("./lib/k
 const geminiRetry = require("./lib/geminiRetry");
 const { Pace } = require("./lib/geminiPace");
 const { ConstellationRun, markFatal, DEFAULT_MAX_IN_FLIGHT, DEFAULT_ROUNDS } = require("./lib/constellation");
+const { Breaker, ModelChain } = require("./lib/geminiBreaker");
+const modelScout = require("./lib/modelScout");
 
 // Load initial environment
 require("dotenv").config({ path: path.join(__dirname, "..", ".env") });
@@ -65,6 +67,78 @@ const pace = new Pace();
 // for the life of the server so the ring steps over one instead of rotating
 // onto it, failing, and rotating again on every subsequent call.
 const deadKeys = new Set();
+
+// Which model to talk to, and whether it still answers anyone.
+//
+// `geminiRetry` decides how long to wait on one request; the chain decides when
+// waiting has stopped being the answer AND where to go instead. The primary
+// stays the floating `-latest` alias, per the owner on 2026-08-27: "they update
+// it so often — I don't want to manually change EVERY api thing every time."
+// The fallbacks behind it get DISCOVERED rather than written down, so a
+// withdrawn model drops out without anyone editing a list. See
+// `lib/geminiBreaker.js` and `lib/modelScout.js`.
+const PRIMARY_MODEL = process.env.GEMINI_MODEL || "gemini-flash-latest";
+const modelCachePath = path.join(pipelineCacheDir, "model-scout.json");
+
+let chain = new ModelChain({ models: [PRIMARY_MODEL] });
+
+/**
+ * Ask the API what exists, probe the newest few, and widen the chain to them.
+ *
+ * Runs at start-up and costs nothing on most days: the verdict caches for
+ * twenty-four hours. A failure here leaves the chain exactly as it was — one
+ * primary — which is what this pipeline ran on before any of it existed.
+ */
+async function refreshModelChain({ force = false } = {}) {
+  const apiKey = keys.key() || process.env.GEMINI_API_KEY || "";
+  if (!apiKey) return chain;
+
+  const io = {
+    log: (message) => console.log(`[Model Scout] ${message}`),
+    listModels: async () => {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=${apiKey}`);
+      if (!res.ok) throw new Error(`models.list returned ${res.status}`);
+      const body = await res.json();
+      return (body.models || [])
+        .filter((m) => (m.supportedGenerationMethods || []).includes("generateContent"))
+        .map((m) => m.name);
+    },
+    probe: async (model) => {
+      const startedAt = Date.now();
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ contents: [{ parts: [{ text: "Reply with exactly: OK" }] }] })
+        }
+      );
+      return { ok: res.ok, status: res.status, ms: Date.now() - startedAt };
+    },
+    readCache: () => {
+      try {
+        return fs.existsSync(modelCachePath)
+          ? JSON.parse(fs.readFileSync(modelCachePath, "utf8"))
+          : null;
+      } catch (err) { return null; }
+    },
+    writeCache: (data) => {
+      try { fs.writeFileSync(modelCachePath, JSON.stringify(data, null, 2), "utf8"); }
+      catch (err) { console.error("[Model Scout] Could not cache the chain:", err.message); }
+    }
+  };
+
+  try {
+    const { chain: discovered } = await modelScout.discoverChain(io, { force });
+    // The alias leads whatever discovery found, and never appears twice.
+    const models = [PRIMARY_MODEL, ...discovered.filter((m) => m !== PRIMARY_MODEL)];
+    chain = new ModelChain({ models });
+    console.log(`[Model Scout] Chain: ${models.join(" → ")}`);
+  } catch (err) {
+    console.error("[Model Scout] Discovery failed, keeping the primary alone:", err.message);
+  }
+  return chain;
+}
 
 // Dates with a `/api/process-stream` run in flight. The batch resume cache is
 // one file per date, read whole and written whole, so two concurrent runs on
@@ -576,7 +650,21 @@ async function runBackgroundOcr() {
 // busy server said nothing at all about the prompt.
 const CONTENT_RETRIES = 3;
 
-const GEMINI_MODEL = "gemini-flash-latest";
+// What the fallback exists for, measured against the ring's own key on
+// 2026-08-27 while the pipeline was failing:
+//
+//   gemini-flash-latest       200  29,160ms   ← two characters, twenty-nine seconds
+//   gemini-3.6-flash          200   1,072ms
+//   gemini-flash-lite-latest  200  16,636ms
+//   gemini-3.5-flash          503   (high demand)
+//   gemini-3.7-flash          429   (outside this tier)
+//   gemini-2.5-flash          404   (withdrawn)
+//
+// The alias never went down — it went twenty-seven times slower, which a
+// fifty-page prompt experiences as a timeout and reports as a 503. Hence a
+// chain rather than a pin: the alias keeps the lead it earns by auto-updating,
+// and the run steps past it only while it misbehaves. That 404 is also why the
+// fallbacks get discovered instead of written down.
 
 // `scrubSecrets` comes from `lib/keyRing` so the CLI applies the same guard.
 // It lived here for a while, which meant `processScreenshots.js` wrote raw
@@ -605,8 +693,23 @@ async function generateContentWithRetry(prompt, onStatusUpdate = null, meta = {}
   if (!activeKey) {
     throw new Error("No GEMINI_API_KEY found. Add one in Settings, or put it in .env.");
   }
-  const buildModel = (key) =>
-    new GoogleGenerativeAI(key).getGenerativeModel({ model: GEMINI_MODEL });
+
+  // Refuse before spending a request. Every model in the chain has already
+  // proved it answers nobody, and a call that starts here would spend ten
+  // minutes and eight requests to learn it again.
+  if (chain.blocked()) {
+    const refusal = new Error(chain.describe());
+    refusal.noRetry = true;
+    refusal.breakerOpen = true;
+    note(refusal.message);
+    throw refusal;
+  }
+
+  // Re-read per attempt below, so a model that trips MID-CALL sends the very
+  // next retry somewhere else instead of failing the call.
+  let modelName = chain.current();
+  const buildModel = (key, name = modelName) =>
+    new GoogleGenerativeAI(key).getGenerativeModel({ model: name });
   let model = buildModel(activeKey);
 
   // Each OTHER key in the ring gets one shot at this call before the ring
@@ -649,6 +752,16 @@ async function generateContentWithRetry(prompt, onStatusUpdate = null, meta = {}
       if (owed > 500) note(`Holding ${Math.round(owed / 1000)}s for the rate window.`);
     });
 
+    // The chain may have moved since the last attempt — either this call's own
+    // failures tripped the primary, or a concurrent call's did. Rebuilding here
+    // is what turns an outage into a fallback rather than into a dead call.
+    const servingModel = chain.current();
+    if (servingModel && servingModel !== modelName) {
+      note(`Switching to ${servingModel} — ${chain.describe()}`);
+      modelName = servingModel;
+      model = buildModel(activeKey, modelName);
+    }
+
     const keyLabel = (keys.active() || {}).label || null;
     patience.sent();
 
@@ -671,6 +784,17 @@ async function generateContentWithRetry(prompt, onStatusUpdate = null, meta = {}
     if (apiError) {
       const status = geminiRetry.statusOf(apiError);
       let move = patience.consider(apiError);
+
+      // Count it against the MODEL, not this call. Recording per request
+      // rather than per call is what lets the breaker notice an outage while
+      // the first wave of calls still sits in its patience loop — waiting for
+      // all of them to give up first would spend the requests the breaker
+      // exists to save.
+      if (geminiRetry.classify(apiError) === geminiRetry.TRANSIENT) {
+        if (chain.observeFailure(fingerprint(activeKey), status, modelName)) {
+          note(chain.describe());
+        }
+      }
 
       if (move === geminiRetry.Patience.ROTATE) {
         if (KeyRing.isDeadKeyError(apiError)) {
@@ -696,16 +820,29 @@ async function generateContentWithRetry(prompt, onStatusUpdate = null, meta = {}
       }
 
       if (move === geminiRetry.Patience.WAIT && patience.afford(apiError)) {
-        note(patience.waitingLine(apiError));
-        await patience.rest();
-        continue;
+        // Checked HERE, before the wait, so calls already in flight abandon
+        // their remaining patience the moment enough keys agree the model has
+        // gone. Falling through lands in the give-up block below, which
+        // records the call the same way it records any other defeat.
+        // Only a chain with NOWHERE left to go abandons the wait. While a
+        // fallback still answers, the retry above has already switched to it,
+        // and waiting a moment for that switch beats failing the call.
+        if (chain.blocked()) {
+          note(`Abandoning the wait — ${chain.describe()}`);
+          apiError.noRetry = true;
+          apiError.breakerOpen = true;
+        } else {
+          note(patience.waitingLine(apiError));
+          await patience.rest();
+          continue;
+        }
       }
 
       const durationMs = Date.now() - startTime;
       note(patience.closingLine(apiError));
       recordGeminiCall({
         type: meta.type || "general",
-        model: GEMINI_MODEL,
+        model: modelName,
         durationMs,
         durationSec: parseFloat((durationMs / 1000).toFixed(2)),
         inputTokens: Math.ceil(prompt.length / 4),
@@ -738,7 +875,7 @@ async function generateContentWithRetry(prompt, onStatusUpdate = null, meta = {}
         const giveUp = new Error(`Gemini returned an unusable reply after ${CONTENT_RETRIES} attempts: ${complaint}`);
         recordGeminiCall({
           type: meta.type || "general",
-          model: GEMINI_MODEL,
+          model: modelName,
           durationMs,
           durationSec: parseFloat((durationMs / 1000).toFixed(2)),
           inputTokens: Math.ceil(prompt.length / 4),
@@ -757,6 +894,10 @@ async function generateContentWithRetry(prompt, onStatusUpdate = null, meta = {}
       }
     }
 
+    // A reply arrived and read as usable, so whatever the chain suspected about
+    // this model, it suspected wrongly as of now.
+    chain.observeSuccess(modelName);
+
     const durationMs = Date.now() - startTime;
     const durationSec = parseFloat((durationMs / 1000).toFixed(2));
     note(`Response received in ${durationSec}s.`);
@@ -767,7 +908,7 @@ async function generateContentWithRetry(prompt, onStatusUpdate = null, meta = {}
 
     const callStat = {
       type: meta.type || "general",
-      model: GEMINI_MODEL,
+      model: modelName,
       durationMs,
       durationSec,
       inputTokens,
@@ -1072,6 +1213,10 @@ app.get("/api/status", async (req, res) => {
     const statsData = readGeminiStats();
     res.json({
       success: true,
+      // What the model itself looks like right now, so the GUI can say "the
+      // endpoint stopped answering" rather than leaving a person to guess from
+      // a run that failed for no visible reason.
+      modelHealth: chain.report(),
       bookTitle: meta.bookTitle || "",
       recentBooks: Array.isArray(meta.recentBooks) ? meta.recentBooks : [],
       dailyQuotaTarget: meta.dailyQuotaTarget || 50,
@@ -1098,6 +1243,17 @@ app.get("/api/status", async (req, res) => {
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
+});
+
+// Clear the model breaker by hand, for a person who knows the outage ended and
+// would rather not wait out the cooldown.
+app.post("/api/reset-model-breaker", async (req, res) => {
+  chain.reset();
+  console.log("[Model Chain] Cleared by hand.");
+  // A person pressing this usually believes something changed, so re-probe the
+  // roster rather than trusting a cache written while the model was down.
+  if (req.body && req.body.rediscover) await refreshModelChain({ force: true });
+  res.json({ success: true, report: chain.report() });
 });
 
 // Endpoint to fetch full Gemini API stats and 24hr UTC windows breakdown
@@ -2500,6 +2656,11 @@ const server = app.listen(PORT, () => {
   console.log(` E-Reader Screenshot Transcriber GUI Online     `);
   console.log(` Server active on: http://localhost:${PORT}      `);
   console.log(`================================================`);
+
+  // Learn the model roster in the background. Cached for a day, so this costs
+  // nothing on most starts and never blocks the server coming up.
+  refreshModelChain().catch((err) =>
+    console.error("[Model Scout] Start-up discovery failed:", err.message));
 
   // Trigger open browser on Windows automatically (set NO_AUTO_OPEN=1 to skip, e.g. headless testing)
   if (!process.env.NO_AUTO_OPEN) {

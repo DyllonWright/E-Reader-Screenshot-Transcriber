@@ -3311,3 +3311,59 @@ select option:disabled {
   border: 1px solid hsla(190, 100%, 50%, 0.35);
   background: hsla(190, 100%, 50%, 0.1);
 }
+
+/* --- Model outage banner --------------------------------------------------
+   Appears only once several keys agree the endpoint stopped answering. Amber,
+   not red: a stepped-past model reads as a detour the run handled, and red
+   would claim a failure that has not happened. */
+.model-health {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 14px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(233, 160, 60, 0.38);
+  background: linear-gradient(180deg, rgba(233, 160, 60, 0.1), rgba(233, 160, 60, 0.04));
+  animation: fadeIn 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.model-health.is-down {
+  border-color: hsla(350, 75%, 52%, 0.42);
+  background: linear-gradient(180deg, hsla(350, 75%, 52%, 0.11), hsla(350, 75%, 52%, 0.04));
+}
+
+.mh-icon {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  color: hsl(38, 90%, 62%);
+}
+
+.model-health.is-down .mh-icon {
+  color: hsl(350, 85%, 66%);
+}
+
+.mh-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mh-title {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: -0.1px;
+}
+
+.mh-detail {
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
+
+.model-health .btn {
+  margin-left: auto;
+  flex-shrink: 0;
+}
