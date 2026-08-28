@@ -592,7 +592,15 @@ document.addEventListener("DOMContentLoaded", () => {
     // shows its whole history rather than only what it says next.
     constellationLogs: {},           // "__orch" | date -> [{t, msg, type}]
     constellationLogScope: "__orch", // which console the terminal currently shows
-    constellationLogAlerts: {}       // date -> true when an error landed unseen
+    constellationLogAlerts: {},      // date -> true when an error landed unseen
+
+    // Seed every eligible day on the next render of the batch list. Flipping
+    // the switch means "run the backlog", so the backlog arrives already
+    // ticked and dropping a day costs one click — where starting empty cost a
+    // click per day to say what the switch already said. A flag rather than a
+    // direct call because `loadStatus()` refreshes `datesInfo` asynchronously,
+    // and seeding against a stale list would tick yesterday's answer.
+    constellationSeedPending: false
   };
   let ocrPollTimeout = null;
   let geminiTimerId = null;
@@ -820,6 +828,11 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     const pickMode = appState.constellationMode;
+
+    if (pickMode && appState.constellationSeedPending) {
+      appState.constellationSeedPending = false;
+      eligibleDates().forEach(d => appState.constellationPicks.add(d));
+    }
 
     appState.datesInfo.forEach(info => {
       const eligible = Boolean(info.constellationEligible);
@@ -1883,7 +1896,11 @@ document.addEventListener("DOMContentLoaded", () => {
     renderEmptyIllustrations();
     if (constellationBoardCard) constellationBoardCard.classList.add("hidden");
     setSuccessPanelMode("single");
+    // Arriving back at Step 1 reads as a fresh start: whatever still qualifies
+    // after the finished days archived out gets ticked again, so a day that
+    // failed its rounds sits ready for another launch.
     appState.constellationPicks.clear();
+    appState.constellationSeedPending = appState.constellationMode;
     setStepActive(stepConfig, panelConfig);
     loadStatus();
   }
@@ -2463,7 +2480,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function setConstellationMode(on) {
     appState.constellationMode = Boolean(on);
-    if (!appState.constellationMode) appState.constellationPicks.clear();
+    if (appState.constellationMode) {
+      appState.constellationSeedPending = true;   // every text-only day, ticked
+    } else {
+      appState.constellationPicks.clear();
+    }
     if (constellationBar) constellationBar.classList.toggle("hidden", !appState.constellationMode);
     renderBatchList();
   }
