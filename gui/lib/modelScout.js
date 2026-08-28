@@ -34,6 +34,18 @@ const DEFAULT_LIMIT = 4;
 // A day. Model rosters change on Google's release cadence, not on ours.
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 
+// How many times slower than the best answer a model may be before the chain
+// stops leading with it. Five, against a measurement that made the case: on
+// 2026-08-27 the alias answered a two-token prompt in 29,160ms and
+// `gemini-3.6-flash` answered the same prompt in 1,072ms — twenty-seven times.
+// A model that slow never FAILS on a small prompt, so no breaker sees it; it
+// fails on a fifty-page one, as a timeout reported as a 503, ten minutes later.
+const DEFAULT_SLOW_FACTOR = 5;
+
+// ...and never below this, so a 40ms-vs-200ms difference reorders nothing.
+// Only a wait a person would notice counts as degradation.
+const DEFAULT_SLOW_FLOOR_MS = 8000;
+
 // Names that answer `generateContent` but not for this pipeline's purpose —
 // audio, images, video, embeddings, research agents. Matching on the NAME reads
 // as fragile, and it is; the probe below is the real gate, and this only keeps
@@ -86,6 +98,88 @@ function rankModels(names, { tier = "flash" } = {}) {
   return scored.map((s) => s.name);
 }
 
+/**
+ * Order a verified chain, demoting the primary only when measurably degraded.
+ *
+ * THE COMPARISON IS ONLY FAIR BECAUSE THE PROMPT IS IDENTICAL. Every latency
+ * here comes from the same two-token probe, so the numbers mean the same thing
+ * across models. Absolute latency from real traffic would not work: a fifty-page
+ * batch legitimately takes a minute, and a threshold that tolerated that would
+ * never notice a model taking a minute to say "OK".
+ *
+ * The primary keeps the lead it earns by auto-updating — the owner's whole
+ * reason for running an alias — and loses it only to a number, never to a
+ * hardcoded preference. When the alias recovers, tomorrow's probe restores it
+ * with no edit anywhere.
+ *
+ * @param {object} opts
+ * @param {string} opts.primary          the alias the owner wants leading
+ * @param {object[]} opts.checked        [{model, ok, ms}] from the probes
+ * @returns {{chain: string[], degraded: null|{model, ms, bestModel, bestMs, factor}}}
+ */
+function orderByHealth({ primary, checked = [], slowFactor = DEFAULT_SLOW_FACTOR,
+                         slowFloorMs = DEFAULT_SLOW_FLOOR_MS } = {}) {
+  const answered = checked.filter((c) => c.ok && Number.isFinite(c.ms));
+  const primaryProbe = answered.find((c) => c.model === primary) || null;
+  const primaryAttempt = checked.find((c) => c.model === primary) || null;
+  const others = answered.filter((c) => c.model !== primary);
+
+  // Ranked order already; keep it, and only ask whether the primary leads.
+  const fallbacks = others.map((c) => c.model);
+
+  if (others.length === 0) {
+    // Nowhere else to go, so the order cannot improve on itself.
+    return { chain: [primary, ...fallbacks], degraded: null };
+  }
+
+  // The primary was probed and did NOT answer, while others did.
+  //
+  // Leaving it in front here was a real bug, caught by running this against the
+  // live API on 2026-08-28: the alias returned 503 to its own probe, and the
+  // chain still led with it — so the first real call would spend its full
+  // ten-minute patience and eight requests rediscovering what the one-request
+  // probe had just established. Evidence a moment old is still evidence.
+  if (primaryAttempt && !primaryProbe) {
+    return {
+      chain: [...fallbacks, primary],
+      degraded: {
+        model: primary,
+        ms: null,
+        status: primaryAttempt.status || null,
+        bestModel: fallbacks[0],
+        bestMs: others[0] ? others[0].ms : null,
+        factor: null,
+        reason: "no answer"
+      }
+    };
+  }
+
+  if (!primaryProbe) {
+    // Never probed at all — no evidence either way, so leave the order alone.
+    return { chain: [primary, ...fallbacks], degraded: null };
+  }
+
+  const best = others.reduce((a, b) => (b.ms < a.ms ? b : a));
+  const factor = primaryProbe.ms / Math.max(1, best.ms);
+  const degraded = primaryProbe.ms >= slowFloorMs && factor >= slowFactor;
+
+  if (!degraded) return { chain: [primary, ...fallbacks], degraded: null };
+
+  // Demoted, not dropped: it stays in the chain behind the healthy models, so
+  // it still serves if every faster one goes down.
+  return {
+    chain: [best.model, ...fallbacks.filter((m) => m !== best.model), primary],
+    degraded: {
+      model: primary,
+      ms: primaryProbe.ms,
+      bestModel: best.model,
+      bestMs: best.ms,
+      factor: Math.round(factor * 10) / 10,
+      reason: "slow"
+    }
+  };
+}
+
 /** True when a cache entry may still be believed. */
 function cacheIsFresh(cache, now, ttlMs) {
   return Boolean(cache) &&
@@ -113,7 +207,14 @@ async function discoverChain(io, opts = {}) {
     ttlMs = DEFAULT_TTL_MS,
     tier = "flash",
     now = Date.now(),
-    force = false
+    force = false,
+    // The alias the caller wants leading. Probed ALONGSIDE the candidates so
+    // its latency can be compared against theirs on an identical prompt —
+    // without that measurement a merely-slow primary is invisible, because
+    // slow-but-200 never trips a breaker.
+    primary = null,
+    slowFactor = DEFAULT_SLOW_FACTOR,
+    slowFloorMs = DEFAULT_SLOW_FLOOR_MS
   } = opts;
   const log = io.log || (() => {});
 
@@ -121,7 +222,12 @@ async function discoverChain(io, opts = {}) {
     const cache = io.readCache();
     if (cacheIsFresh(cache, now, ttlMs)) {
       log(`Model chain from cache (checked ${new Date(cache.checkedAt).toISOString()}): ${cache.chain.join(" → ")}`);
-      return { chain: cache.chain, checked: cache.checked || [], cached: true };
+      return {
+        chain: cache.chain,
+        checked: cache.checked || [],
+        degraded: cache.degraded || null,
+        cached: true
+      };
     }
   }
 
@@ -132,17 +238,26 @@ async function discoverChain(io, opts = {}) {
     log(`Could not list models (${err.message}) — keeping whatever the cache held.`);
     const cache = io.readCache ? io.readCache() : null;
     if (cache && Array.isArray(cache.chain) && cache.chain.length) {
-      return { chain: cache.chain, checked: cache.checked || [], cached: true };
+      return {
+        chain: cache.chain,
+        checked: cache.checked || [],
+        degraded: cache.degraded || null,
+        cached: true
+      };
     }
-    return { chain: [], checked: [], cached: false };
+    return { chain: [], checked: [], degraded: null, cached: false };
   }
 
   const ranked = rankModels(listed, { tier }).slice(0, limit);
-  log(`Ranked candidates: ${ranked.join(", ") || "(none)"} — probing each once.`);
+  // The primary goes through the SAME probe as the candidates. One extra
+  // request a day, and it is the only way to learn that the alias answers but
+  // takes twenty-nine seconds to do it.
+  const toProbe = primary ? [primary, ...ranked] : ranked;
+  log(`Probing: ${toProbe.join(", ") || "(none)"} — one two-token request each.`);
 
   const checked = [];
   const chain = [];
-  for (const model of ranked) {
+  for (const model of toProbe) {
     let verdict;
     try {
       verdict = await io.probe(model);
@@ -151,24 +266,44 @@ async function discoverChain(io, opts = {}) {
     }
     checked.push({ model, ...verdict });
     if (verdict.ok) {
-      chain.push(model);
+      if (model !== primary) chain.push(model);
       log(`  ${model}: answered in ${verdict.ms}ms — kept.`);
     } else {
       log(`  ${model}: ${verdict.status || verdict.error || "no answer"} — dropped.`);
     }
   }
 
-  if (io.writeCache && chain.length > 0) {
-    io.writeCache({ checkedAt: now, chain, checked });
+  // Ordering is a separate decision from verification, and stays pure.
+  let ordered = chain;
+  let degraded = null;
+  if (primary) {
+    const verdict = orderByHealth({ primary, checked, slowFactor, slowFloorMs });
+    ordered = verdict.chain;
+    degraded = verdict.degraded;
+    if (degraded && degraded.reason === "slow") {
+      log(`${degraded.model} answered, but in ${degraded.ms}ms against ` +
+          `${degraded.bestMs}ms from ${degraded.bestModel} — ${degraded.factor}x slower. ` +
+          `Leading with ${degraded.bestModel} until it recovers.`);
+    } else if (degraded) {
+      log(`${degraded.model} did not answer its own check (${degraded.status || "no status"}). ` +
+          `Leading with ${degraded.bestModel} rather than spending a full call to learn it again.`);
+    }
   }
 
-  return { chain, checked, cached: false };
+  if (io.writeCache && ordered.length > 0) {
+    io.writeCache({ checkedAt: now, chain: ordered, checked, degraded });
+  }
+
+  return { chain: ordered, checked, degraded, cached: false };
 }
 
 module.exports = {
   rankModels,
+  orderByHealth,
   discoverChain,
   cacheIsFresh,
   DEFAULT_LIMIT,
   DEFAULT_TTL_MS,
+  DEFAULT_SLOW_FACTOR,
+  DEFAULT_SLOW_FLOOR_MS,
 };

@@ -5,7 +5,7 @@
 // against a tidy invention.
 "use strict";
 
-const { rankModels, discoverChain, cacheIsFresh } = require("../modelScout");
+const { rankModels, discoverChain, cacheIsFresh, orderByHealth } = require("../modelScout");
 const { ModelChain } = require("../geminiBreaker");
 
 let pass = 0;
@@ -188,6 +188,147 @@ console.log("\n== ModelChain: every model down means blocked ==");
 
   chain.reset();
   ok("reset brings the primary back", chain.current() === "m1", chain.current());
+}
+
+
+console.log("\n== the degraded-but-200 alias: slow never trips a breaker ==");
+{
+  // The real 2026-08-27 numbers. The alias ANSWERED; it just took 29s to say
+  // "OK" while a fallback took 1s. No breaker sees this, which is the gap.
+  const REAL = [
+    { model: "gemini-flash-latest", ok: true, ms: 29160 },
+    { model: "gemini-3.6-flash", ok: true, ms: 1072 },
+    { model: "gemini-3.5-flash-lite", ok: true, ms: 11288 },
+  ];
+  const out = orderByHealth({ primary: "gemini-flash-latest", checked: REAL });
+  ok("stops leading with the slow alias", out.chain[0] === "gemini-3.6-flash", out.chain);
+  ok("keeps it in the chain rather than dropping it",
+    out.chain.includes("gemini-flash-latest"), out.chain);
+  ok("puts it LAST, behind every healthy model",
+    out.chain[out.chain.length - 1] === "gemini-flash-latest", out.chain);
+  ok("reports the measurement that decided it", out.degraded.factor === 27.2, out.degraded);
+  ok("names both sides of the comparison",
+    out.degraded.bestModel === "gemini-3.6-flash" && out.degraded.ms === 29160, out.degraded);
+}
+
+console.log("\n== a healthy alias keeps the lead ==");
+{
+  const out = orderByHealth({
+    primary: "gemini-flash-latest",
+    checked: [
+      { model: "gemini-flash-latest", ok: true, ms: 1200 },
+      { model: "gemini-3.6-flash", ok: true, ms: 1072 },
+    ]
+  });
+  ok("alias still first", out.chain[0] === "gemini-flash-latest", out.chain);
+  ok("nothing reported as degraded", out.degraded === null);
+}
+
+console.log("\n== small absolute differences never reorder anything ==");
+{
+  // 40ms vs 200ms is 5x, but nobody waits on either. The floor decides.
+  const out = orderByHealth({
+    primary: "gemini-flash-latest",
+    checked: [
+      { model: "gemini-flash-latest", ok: true, ms: 200 },
+      { model: "gemini-3.6-flash", ok: true, ms: 40 },
+    ]
+  });
+  ok("5x but under the floor, so the alias keeps the lead",
+    out.chain[0] === "gemini-flash-latest", out.chain);
+  ok("not called degraded", out.degraded === null);
+}
+
+console.log("\n== slow, but not slow ENOUGH, keeps the lead ==");
+{
+  const out = orderByHealth({
+    primary: "gemini-flash-latest",
+    checked: [
+      { model: "gemini-flash-latest", ok: true, ms: 9000 },   // over the floor
+      { model: "gemini-3.6-flash", ok: true, ms: 3000 },      // only 3x
+    ]
+  });
+  ok("3x is inside tolerance", out.chain[0] === "gemini-flash-latest", out.chain);
+  ok("not degraded", out.degraded === null);
+}
+
+console.log("\n== nothing to compare against leaves the order alone ==");
+{
+  const alone = orderByHealth({
+    primary: "gemini-flash-latest",
+    checked: [{ model: "gemini-flash-latest", ok: true, ms: 29160 }]
+  });
+  ok("a lone slow primary still leads — there is nowhere else to go",
+    alone.chain.join(",") === "gemini-flash-latest", alone.chain);
+  ok("not degraded, because degraded is a comparison", alone.degraded === null);
+
+  const noProbe = orderByHealth({
+    primary: "gemini-flash-latest",
+    checked: [{ model: "gemini-3.6-flash", ok: true, ms: 1000 }]
+  });
+  ok("a primary never probed leaves the order alone — no evidence either way",
+    noProbe.degraded === null && noProbe.chain[0] === "gemini-flash-latest", noProbe.chain);
+}
+
+console.log("\n== a primary that FAILED its own probe does not keep the lead ==");
+{
+  // Caught by running against the live API on 2026-08-28: the alias returned
+  // 503 to its own probe and the chain still led with it, so the first real
+  // call would spend ten minutes rediscovering what one request had settled.
+  const out = orderByHealth({
+    primary: "gemini-flash-latest",
+    checked: [
+      { model: "gemini-flash-latest", ok: false, status: 503, ms: 900 },
+      { model: "gemini-3.6-flash", ok: true, ms: 1433 },
+      { model: "gemini-3.5-flash-lite", ok: true, ms: 1296 },
+    ]
+  });
+  ok("leads with a model that answered", out.chain[0] === "gemini-3.6-flash", out.chain);
+  ok("alias demoted to last, not dropped",
+    out.chain[out.chain.length - 1] === "gemini-flash-latest", out.chain);
+  ok("reports why", out.degraded.reason === "no answer", out.degraded);
+  ok("carries the status the probe saw", out.degraded.status === 503, out.degraded);
+}
+
+console.log("\n== a failed primary with no working fallback still leads ==");
+{
+  const out = orderByHealth({
+    primary: "gemini-flash-latest",
+    checked: [
+      { model: "gemini-flash-latest", ok: false, status: 503, ms: 900 },
+      { model: "gemini-3.6-flash", ok: false, status: 503, ms: 800 },
+    ]
+  });
+  ok("nowhere better to go, so the order stands",
+    out.chain[0] === "gemini-flash-latest", out.chain);
+  ok("not reported as degraded — everything is down, which the breaker owns",
+    out.degraded === null);
+}
+
+console.log("\n== discovery probes the primary and returns the measured order ==");
+{
+  const probed = [];
+  const MS = {
+    "gemini-flash-latest": { ok: true, status: 200, ms: 29160 },
+    "gemini-3.7-flash": { ok: false, status: 429, ms: 170 },
+    "gemini-3.6-flash": { ok: true, status: 200, ms: 1072 },
+    "gemini-3.5-flash": { ok: false, status: 503, ms: 4513 },
+    "gemini-2.5-flash": { ok: false, status: 404, ms: 131 },
+    "gemini-3.5-flash-lite": { ok: true, status: 200, ms: 11288 },
+  };
+  const out = await discoverChain({
+    listModels: async () => ROSTER_2026_08_27,
+    probe: async (m) => { probed.push(m); return MS[m] || { ok: true, status: 200, ms: 900 }; },
+    readCache: () => null,
+    writeCache: () => {},
+  }, { limit: 4, now: 1000, primary: "gemini-flash-latest" });
+
+  ok("probed the primary first", probed[0] === "gemini-flash-latest", probed);
+  ok("probed the primary PLUS the top 4", probed.length === 5, probed.length);
+  ok("led with the fast model, not the slow alias",
+    out.chain[0] === "gemini-3.6-flash", out.chain);
+  ok("the alias sits last, still available", out.chain[out.chain.length - 1] === "gemini-flash-latest", out.chain);
+  ok("surfaced the degradation for the UI", out.degraded && out.degraded.factor === 27.2, out.degraded);
 }
 
 console.log(`\n${pass} passed, ${fail} failed\n`);

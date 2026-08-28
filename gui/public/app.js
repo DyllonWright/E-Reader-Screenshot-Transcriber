@@ -2982,8 +2982,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const stepped = (health.models || []).filter(m => m.blocked).map(m => m.model);
     const allDown = !health.active;
+    // A model that ANSWERS but crawls never trips a breaker, so it would show
+    // nothing here without its own branch — and it is the state that actually
+    // cost a night of runs.
+    const slow = health.degraded || null;
 
-    if (stepped.length === 0 && !allDown) {
+    if (stepped.length === 0 && !allDown && !slow) {
       banner.classList.add("hidden");
       return;
     }
@@ -2996,6 +3000,12 @@ document.addEventListener("DOMContentLoaded", () => {
     if (allDown) {
       title.textContent = "Gemini stopped answering";
       detail.textContent = `Every model tried (${(health.models || []).map(m => m.model).join(", ")}) returned errors across several keys. Runs will refuse rather than spend ten minutes each discovering it again.`;
+    } else if (slow && stepped.length === 0) {
+      const secs = (ms) => `${(ms / 1000).toFixed(1)}s`;
+      title.textContent = `Running on ${health.active}`;
+      detail.textContent = slow.reason === "slow"
+        ? `${slow.model} still answers, but took ${secs(slow.ms)} on the same two-token check that ${slow.bestModel} answered in ${secs(slow.bestMs)} — ${slow.factor}x slower. A long batch meets that as a timeout, so the run leads with the quicker model. Tomorrow's check restores ${slow.model} if it recovers.`
+        : `${slow.model} did not answer its own check${slow.status ? ` (${slow.status})` : ""}, so the run leads with ${slow.bestModel} instead of spending a full call to learn the same thing. Tomorrow's check restores ${slow.model} if it recovers.`;
     } else {
       title.textContent = `Running on ${health.active}`;
       detail.textContent = `Stepped past ${stepped.join(", ")}. The chain returns to ${health.primary} on its own once it answers again.`;

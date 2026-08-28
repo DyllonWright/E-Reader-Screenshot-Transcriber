@@ -89,6 +89,13 @@ const modelCachePath = path.join(pipelineCacheDir, "model-scout.json");
 
 let chain = new ModelChain({ models: [PRIMARY_MODEL] });
 
+// Set when the primary answers but far slower than a fallback does. NOT a
+// breaker state — a slow model still succeeds, so nothing trips. It exists
+// because that is exactly how 2026-08-27 failed: the alias never went down, it
+// went twenty-seven times slower, and a fifty-page prompt met that as a timeout
+// reported as a 503 ten minutes later.
+let modelDegraded = null;
+
 /**
  * Ask the API what exists, probe the newest few, and widen the chain to them.
  *
@@ -136,10 +143,19 @@ async function refreshModelChain({ force = false } = {}) {
   };
 
   try {
-    const { chain: discovered } = await modelScout.discoverChain(io, { force });
-    // The alias leads whatever discovery found, and never appears twice.
-    const models = [PRIMARY_MODEL, ...discovered.filter((m) => m !== PRIMARY_MODEL)];
+    // `primary` goes IN, so the scout probes the alias on the same two-token
+    // prompt as the candidates and can order by measured latency. The order it
+    // returns already places the primary — first when healthy, behind the fast
+    // models when measurably degraded — so nothing here re-sorts it.
+    const { chain: discovered, degraded } = await modelScout.discoverChain(io, {
+      force,
+      primary: PRIMARY_MODEL
+    });
+    const models = discovered.length
+      ? [...new Set([...discovered, PRIMARY_MODEL])]
+      : [PRIMARY_MODEL];
     chain = new ModelChain({ models });
+    modelDegraded = degraded || null;
     console.log(`[Model Scout] Chain: ${models.join(" → ")}`);
   } catch (err) {
     console.error("[Model Scout] Discovery failed, keeping the primary alone:", err.message);
@@ -1274,7 +1290,7 @@ app.get("/api/status", async (req, res) => {
       // What the model itself looks like right now, so the GUI can say "the
       // endpoint stopped answering" rather than leaving a person to guess from
       // a run that failed for no visible reason.
-      modelHealth: chain.report(),
+      modelHealth: { ...chain.report(), degraded: modelDegraded },
       keyRingHealth: ringLatch.report(),
       bookTitle: meta.bookTitle || "",
       recentBooks: Array.isArray(meta.recentBooks) ? meta.recentBooks : [],
