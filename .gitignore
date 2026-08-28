@@ -25,3 +25,6 @@ meta.json
 # Run telemetry: rewritten on every run, and it publishes the timestamps of
 # reading sessions. The local file stays; the repo stops carrying it.
 gemini_stats.json
+
+# Codex CLI session pointer — local, per-machine
+.context/
