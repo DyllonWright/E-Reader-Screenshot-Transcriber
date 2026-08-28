@@ -28,6 +28,11 @@ and those three own decisions that used to sit conflated in one retry loop.
   keys. This is a public repo.
 - `npm test` runs `gui/lib/__tests__/` — no network, no real `.env`, stubbed
   clock. Run it after touching anything under `gui/lib/`.
+- **A 429, 503, 404, or "the model got slow" has almost certainly happened
+  before.** Read `mission-control/docs/API-QUIRKS.md` before debugging one —
+  quota meters per PROJECT not per key, the daily reset is midnight Pacific,
+  `-latest` aliases degrade before they fail, and pinning a model rots. This
+  repo holds the reference implementation the other repos borrow from.
 
 ## Constellation Run
 
