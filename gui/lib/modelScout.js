@@ -313,13 +313,17 @@ async function discoverChain(io, opts = {}) {
     const verdict = orderByHealth({ primary, checked, slowFactor, slowFloorMs });
     ordered = verdict.chain;
     degraded = verdict.degraded;
+    // Name what actually LEADS, which is the highest-ranked healthy model — not
+    // `bestModel`, which is merely the quickest. They differ whenever a newer
+    // model answers a little slower than an older one.
+    const leader = ordered[0] || primary;
     if (degraded && degraded.reason === "slow") {
       log(`${degraded.model} answered, but in ${degraded.ms}ms against ` +
           `${degraded.bestMs}ms from ${degraded.bestModel} — ${degraded.factor}x slower. ` +
-          `Leading with ${degraded.bestModel} until it recovers.`);
+          `Leading with ${leader} until it recovers.`);
     } else if (degraded) {
       log(`${degraded.model} did not answer its own check (${degraded.status || "no status"}). ` +
-          `Leading with ${degraded.bestModel} rather than spending a full call to learn it again.`);
+          `Leading with ${leader} rather than spending a full call to learn it again.`);
     }
   }
 
