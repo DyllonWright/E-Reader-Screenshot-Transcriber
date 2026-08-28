@@ -331,6 +331,43 @@ console.log("\n== discovery probes the primary and returns the measured order ==
   ok("surfaced the degradation for the UI", out.degraded && out.degraded.factor === 27.2, out.degraded);
 }
 
+
+console.log("\n== a crawling FALLBACK drops behind the quick ones ==");
+{
+  // The live roster on 2026-08-28: 3.5-flash answered the two-token probe in
+  // 26,919ms and 3.5-flash-lite in 526ms, yet rank order put the slow one
+  // first. Stepping off a failed leader would have landed on the 27-second
+  // model — the failure the chain exists to avoid, one position later.
+  const out = orderByHealth({
+    primary: "gemini-flash-latest",
+    checked: [
+      { model: "gemini-flash-latest", ok: false, status: 429, ms: 300 },
+      { model: "gemini-3.6-flash", ok: true, ms: 1366 },
+      { model: "gemini-3.5-flash", ok: true, ms: 26919 },
+      { model: "gemini-3.5-flash-lite", ok: true, ms: 526 },
+    ]
+  });
+  ok("quickest healthy model leads", out.chain[0] === "gemini-3.6-flash", out.chain);
+  ok("the crawling fallback sits behind the quick one",
+    out.chain.indexOf("gemini-3.5-flash-lite") < out.chain.indexOf("gemini-3.5-flash"), out.chain);
+  ok("the failed primary is still last",
+    out.chain[out.chain.length - 1] === "gemini-flash-latest", out.chain);
+}
+
+console.log("\n== comparable speeds keep newest-first order ==");
+{
+  const out = orderByHealth({
+    primary: "gemini-flash-latest",
+    checked: [
+      { model: "gemini-flash-latest", ok: true, ms: 900 },
+      { model: "gemini-3.6-flash", ok: true, ms: 1100 },
+      { model: "gemini-3.5-flash", ok: true, ms: 1300 },
+    ]
+  });
+  ok("nothing reshuffled when everything answers promptly",
+    out.chain.join(",") === "gemini-flash-latest,gemini-3.6-flash,gemini-3.5-flash", out.chain);
+}
+
 console.log(`\n${pass} passed, ${fail} failed\n`);
 process.exit(fail ? 1 : 0);
 })();

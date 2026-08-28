@@ -103,7 +103,19 @@ let modelDegraded = null;
  * twenty-four hours. A failure here leaves the chain exactly as it was — one
  * primary — which is what this pipeline ran on before any of it existed.
  */
-async function refreshModelChain({ force = false } = {}) {
+// Discovery in flight, so four concurrent days cannot each launch their own
+// roster probe. The first caller's promise is handed to everyone waiting.
+let discoveryInFlight = null;
+
+async function refreshModelChain(opts = {}) {
+  if (discoveryInFlight) return discoveryInFlight;
+  discoveryInFlight = doRefreshModelChain(opts).finally(() => {
+    discoveryInFlight = null;
+  });
+  return discoveryInFlight;
+}
+
+async function doRefreshModelChain({ force = false } = {}) {
   const apiKey = keys.key() || process.env.GEMINI_API_KEY || "";
   if (!apiKey) return chain;
 
@@ -154,7 +166,11 @@ async function refreshModelChain({ force = false } = {}) {
     const models = discovered.length
       ? [...new Set([...discovered, PRIMARY_MODEL])]
       : [PRIMARY_MODEL];
-    chain = new ModelChain({ models });
+    // Carry the OLD chain's judgement across. Building fresh breakers here
+    // would forgive every model the run had just watched fail, so a model
+    // proven dead a minute ago would go back into rotation because somebody
+    // pressed Check now.
+    chain = new ModelChain({ models }).adoptFrom(chain);
     modelDegraded = degraded || null;
     console.log(`[Model Scout] Chain: ${models.join(" → ")}`);
   } catch (err) {
@@ -803,8 +819,21 @@ async function generateContentWithRetry(prompt, onStatusUpdate = null, meta = {}
     // The chain may have moved since the last attempt — either this call's own
     // failures tripped the primary, or a concurrent call's did. Rebuilding here
     // is what turns an outage into a fallback rather than into a dead call.
-    const servingModel = chain.current();
-    if (servingModel && servingModel !== modelName) {
+    //
+    // `admit()` rather than `current()`: this is the moment a request actually
+    // goes out, and when the chain sits on a half-open model exactly one of the
+    // concurrent callers may carry the probe. The rest fall through to the
+    // refusal below instead of arriving together at a model that just refused
+    // everyone.
+    const servingModel = chain.admit();
+    if (servingModel === null) {
+      const refusal = new Error(chain.describe());
+      refusal.noRetry = true;
+      refusal.breakerOpen = true;
+      note(refusal.message);
+      throw refusal;
+    }
+    if (servingModel !== modelName) {
       note(`Switching to ${servingModel} — ${chain.describe()}`);
       modelName = servingModel;
       model = buildModel(activeKey, modelName);

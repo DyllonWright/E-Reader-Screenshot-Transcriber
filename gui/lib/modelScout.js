@@ -34,6 +34,14 @@ const DEFAULT_LIMIT = 4;
 // A day. Model rosters change on Google's release cadence, not on ours.
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 
+// ...but only for a verdict where EVERY candidate answered. A probe that lands
+// during an outage records a healthy model as dead, and a day is far too long
+// to believe that: 3.5-flash answered 503 to one check on 2026-08-28 and 200 to
+// the next, minutes apart. When any candidate failed, the verdict keeps only
+// this much credibility, so the chain re-checks soon instead of running a day
+// on a snapshot of a bad minute.
+const DEFAULT_DOUBTED_TTL_MS = 20 * 60 * 1000;
+
 // How many times slower than the best answer a model may be before the chain
 // stops leading with it. Five, against a measurement that made the case: on
 // 2026-08-27 the alias answered a two-token prompt in 29,160ms and
@@ -140,8 +148,10 @@ function orderByHealth({ primary, checked = [], slowFactor = DEFAULT_SLOW_FACTOR
   // ten-minute patience and eight requests rediscovering what the one-request
   // probe had just established. Evidence a moment old is still evidence.
   if (primaryAttempt && !primaryProbe) {
+    const bestOther = others.reduce((a, b) => (b.ms < a.ms ? b : a));
+    const slowTest = (ms) => ms >= slowFloorMs && (ms / Math.max(1, bestOther.ms)) >= slowFactor;
     return {
-      chain: [...fallbacks, primary],
+      chain: [...healthyFirst(others, slowTest), primary],
       degraded: {
         model: primary,
         ms: null,
@@ -160,15 +170,16 @@ function orderByHealth({ primary, checked = [], slowFactor = DEFAULT_SLOW_FACTOR
   }
 
   const best = others.reduce((a, b) => (b.ms < a.ms ? b : a));
+  const isSlow = (ms) => ms >= slowFloorMs && (ms / Math.max(1, best.ms)) >= slowFactor;
   const factor = primaryProbe.ms / Math.max(1, best.ms);
-  const degraded = primaryProbe.ms >= slowFloorMs && factor >= slowFactor;
+  const degraded = isSlow(primaryProbe.ms);
 
-  if (!degraded) return { chain: [primary, ...fallbacks], degraded: null };
+  if (!degraded) return { chain: [primary, ...healthyFirst(others, isSlow)], degraded: null };
 
   // Demoted, not dropped: it stays in the chain behind the healthy models, so
   // it still serves if every faster one goes down.
   return {
-    chain: [best.model, ...fallbacks.filter((m) => m !== best.model), primary],
+    chain: [...healthyFirst(others, isSlow), primary],
     degraded: {
       model: primary,
       ms: primaryProbe.ms,
@@ -180,13 +191,34 @@ function orderByHealth({ primary, checked = [], slowFactor = DEFAULT_SLOW_FACTOR
   };
 }
 
+/**
+ * Rank order, but any model that is itself crawling drops behind the rest.
+ *
+ * The fallbacks used to keep pure newest-first order, which the live roster on
+ * 2026-08-28 showed to be wrong: `gemini-3.5-flash` answered the two-token
+ * probe in 26,919ms and `gemini-3.5-flash-lite` in 526ms, yet the slow one sat
+ * ahead of the quick one. Stepping off a failed leader would have landed on the
+ * twenty-seven-second model — the exact failure the chain exists to avoid,
+ * reached one position later.
+ *
+ * Order within each group stays as ranked, so newer still beats older among
+ * models that answer at comparable speed.
+ */
+function healthyFirst(entries, isSlow) {
+  const quick = [];
+  const crawling = [];
+  for (const entry of entries) (isSlow(entry.ms) ? crawling : quick).push(entry.model);
+  return [...quick, ...crawling];
+}
+
 /** True when a cache entry may still be believed. */
-function cacheIsFresh(cache, now, ttlMs) {
-  return Boolean(cache) &&
-    Array.isArray(cache.chain) &&
-    cache.chain.length > 0 &&
-    typeof cache.checkedAt === "number" &&
-    (now - cache.checkedAt) < ttlMs;
+function cacheIsFresh(cache, now, ttlMs, doubtedTtlMs = DEFAULT_DOUBTED_TTL_MS) {
+  if (!cache || !Array.isArray(cache.chain) || cache.chain.length === 0) return false;
+  if (typeof cache.checkedAt !== "number") return false;
+  // A verdict recorded while something was failing gets believed briefly; one
+  // recorded with everything answering gets believed all day.
+  const budget = cache.doubted ? Math.min(doubtedTtlMs, ttlMs) : ttlMs;
+  return (now - cache.checkedAt) < budget;
 }
 
 /**
@@ -205,6 +237,7 @@ async function discoverChain(io, opts = {}) {
   const {
     limit = DEFAULT_LIMIT,
     ttlMs = DEFAULT_TTL_MS,
+    doubtedTtlMs = DEFAULT_DOUBTED_TTL_MS,
     tier = "flash",
     now = Date.now(),
     force = false,
@@ -220,7 +253,7 @@ async function discoverChain(io, opts = {}) {
 
   if (!force && io.readCache) {
     const cache = io.readCache();
-    if (cacheIsFresh(cache, now, ttlMs)) {
+    if (cacheIsFresh(cache, now, ttlMs, doubtedTtlMs)) {
       log(`Model chain from cache (checked ${new Date(cache.checkedAt).toISOString()}): ${cache.chain.join(" → ")}`);
       return {
         chain: cache.chain,
@@ -290,11 +323,19 @@ async function discoverChain(io, opts = {}) {
     }
   }
 
+  // Did anything fail this round? Then this verdict describes a moment, not a
+  // roster, and it should not outlive the moment by much.
+  const doubted = checked.some((c) => !c.ok);
+
   if (io.writeCache && ordered.length > 0) {
-    io.writeCache({ checkedAt: now, chain: ordered, checked, degraded });
+    io.writeCache({ checkedAt: now, chain: ordered, checked, degraded, doubted });
+  }
+  if (doubted) {
+    log(`Some candidates failed this check, so the verdict expires in ` +
+        `${Math.round(Math.min(doubtedTtlMs, ttlMs) / 60000)}m rather than a day.`);
   }
 
-  return { chain: ordered, checked, degraded, cached: false };
+  return { chain: ordered, checked, degraded, doubted, cached: false };
 }
 
 module.exports = {
@@ -304,6 +345,7 @@ module.exports = {
   cacheIsFresh,
   DEFAULT_LIMIT,
   DEFAULT_TTL_MS,
+  DEFAULT_DOUBTED_TTL_MS,
   DEFAULT_SLOW_FACTOR,
   DEFAULT_SLOW_FLOOR_MS,
 };

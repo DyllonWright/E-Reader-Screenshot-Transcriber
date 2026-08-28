@@ -212,6 +212,78 @@ purely decorative (`pointer-events: none`) and freezes under `prefers-reduced-mo
 
 ---
 
+## Staying up when Gemini does not
+
+Three modules under `gui/lib/`, added 2026-08-27/28 after a night that spent
+**217 requests against a 50-request target and landed one success.** Each owns a
+different reason to stop asking, and they behave oppositely on purpose.
+
+| module | the question | the move |
+|---|---|---|
+| `geminiBreaker.js` | has this MODEL stopped answering anyone? | refuse, probe again in 2 min |
+| `ringLatch.js` | has the RING run out of daily room? | refuse until midnight Pacific |
+| `modelScout.js` | which models exist, and which are healthy? | discover, probe, order, cache |
+
+### The breaker, and why it counts distinct keys
+
+Opens only when **6 transient failures span 3 different keys**. A count alone
+cannot tell a dead model from one unlucky key, and this pipeline rotates away
+from unlucky keys constantly. Replaying the real numbers: 6 requests spent, not
+217.
+
+Half-open admits **exactly one** caller. `blocked()` reports; `admit()` commits
+and claims the probe slot. Without that split, four concurrent days all see the
+cooldown expire at the same instant and fire together — four requests to answer
+a one-request question. A claimed slot carries a lease so a caller that dies
+mid-probe cannot wedge the breaker shut.
+
+### The latch, and why it counts distinct ACCOUNTS
+
+Google meters the free tier **per project, not per key**, and this ring holds
+several keys per account (`sanders.llc147@gmail.com` and `sanders.llc147 #2`
+draw on one pool). Counting keys would call one project running out "the ring is
+dry" while eleven keys still had room, so `accountOf()` collapses a label to its
+account first.
+
+Dated, not timed: it holds for the Pacific day it was set on and lifts itself
+when that date rolls. The decision sits on the **give-up path**, not beside the
+rotation — `Patience.consider` returns STOP on its own once the rotation budget
+is spent, and `keys.rotate()` on a 13-key ring always finds another candidate,
+so a latch placed by the rotation never ran.
+
+### The scout, and why nothing here names a model
+
+A hardcoded fallback list rots exactly like a pinned primary: `gemini-2.5-flash`
+answered `404 no longer available` the day this was written. So the scout asks
+`models.list`, ranks newest-first, probes the top few with an identical
+two-token prompt, keeps what answered, and caches for a day.
+
+**Probing is not optional.** `gemini-3.7-flash` appears in the listing and 429s
+on this tier, and a 429 reads as "dry key" everywhere else — an unprobed
+out-of-tier model would march the ring through all 13 keys.
+
+**Ordering is by measured health, because slow never trips a breaker.** The
+alias took 29,160ms to answer two tokens while `gemini-3.6-flash` took 1,072ms;
+a 50-page batch met that as a timeout reported as a 503. Absolute latency cannot
+judge this (a real batch legitimately takes a minute), but the probe prompt is
+identical across models, so those numbers compare. A model answering **≥5×
+slower than the best AND above 8s** drops behind the quick ones — the primary
+included, demoted but never dropped. A primary that fails its own probe goes
+last too: evidence one request old is still evidence.
+
+**A verdict taken during an outage expires in 20 minutes, not a day.** `3.5-flash`
+answered 503 to one check and 200 to the next, minutes apart; believing the bad
+snapshot for a day would bench a live model.
+
+Rebuilding the chain **adopts** the previous breakers. Fresh ones would forgive
+every model the run had just watched fail, so a model proven dead a minute ago
+would re-enter rotation because someone pressed Check now.
+
+`GEMINI_MODEL` in `.env` overrides the primary. `POST /api/reset-model-breaker`
+(`{rediscover:true}`) clears both breaker and latch and re-probes.
+
+---
+
 ## Constellation Run
 
 Added 2026-08-27, after Gemini's 503 rate made a serial backlog painful: one day

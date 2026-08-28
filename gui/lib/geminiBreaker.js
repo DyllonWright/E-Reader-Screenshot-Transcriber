@@ -61,6 +61,32 @@ class Breaker {
     this.openedAt = null;
     this.trips = 0;
     this.lastReason = null;
+
+    // The half-open probe belongs to ONE caller. Four days run concurrently in
+    // a Constellation Run, and without this they all see `blocked() === false`
+    // the instant the cooldown expires and fire together — a thundering herd
+    // that spends four requests to answer a one-request question, against the
+    // model that just refused everyone.
+    this.probeClaimedAt = null;
+  }
+
+  /**
+   * Milliseconds a claimed probe may hold the slot before another caller may
+   * take it. A caller can die between claiming and reporting — a thrown
+   * non-transient error, a closed stream — and a slot that never released
+   * would leave the breaker blocked for good.
+   */
+  get probeLeaseMs() {
+    return Math.max(60000, this.cooldownMs);
+  }
+
+  probeHeld() {
+    if (this.probeClaimedAt === null) return false;
+    if (this.now() - this.probeClaimedAt >= this.probeLeaseMs) {
+      this.probeClaimedAt = null;      // lease expired; the slot is free again
+      return false;
+    }
+    return true;
   }
 
   /**
@@ -79,6 +105,7 @@ class Breaker {
     // request reads as another probe and the breaker stops breaking.
     if (this.state() === HALF_OPEN) {
       this.openedAt = this.now();
+      this.probeClaimedAt = null;      // the probe answered, badly; free the slot
       this.trips += 1;
       this.lastReason =
         `a check request still failed${status ? ` (${status})` : ""} after ${this.failures} failures across ${this.keys.size} keys`;
@@ -109,6 +136,7 @@ class Breaker {
     this.keys.clear();
     this.openedAt = null;
     this.lastReason = null;
+    this.probeClaimedAt = null;
   }
 
   state() {
@@ -116,9 +144,34 @@ class Breaker {
     return (this.now() - this.openedAt) >= this.cooldownMs ? HALF_OPEN : OPEN;
   }
 
-  /** True while no request should go out at all. Half-open lets one through. */
+  /**
+   * True while this caller should send nothing.
+   *
+   * Pure — asking never claims anything, so `report()` and `describe()` can
+   * ask freely. OPEN blocks everyone; HALF_OPEN blocks everyone EXCEPT while
+   * the single probe slot sits unclaimed.
+   */
   blocked() {
-    return this.state() === OPEN;
+    const state = this.state();
+    if (state === OPEN) return true;
+    if (state === HALF_OPEN) return this.probeHeld();
+    return false;
+  }
+
+  /**
+   * Take the right to send, claiming the probe slot when half-open.
+   *
+   * The gate a caller uses immediately before a request, as opposed to
+   * `blocked()`, which only reports. Two callers arriving together get
+   * different answers here, which is the entire point.
+   */
+  admit() {
+    const state = this.state();
+    if (state === OPEN) return false;
+    if (state === CLOSED) return true;
+    if (this.probeHeld()) return false;
+    this.probeClaimedAt = this.now();
+    return true;
   }
 
   /** Milliseconds until the next probe, or 0 when one may go now. */
@@ -142,6 +195,25 @@ class Breaker {
   /** Clear the breaker by hand — the settings panel, or a deliberate retry. */
   reset() {
     this.observeSuccess();
+  }
+
+  /**
+   * Carry another breaker's judgement onto this one.
+   *
+   * Rebuilding the chain (a fresh discovery, or the Check now button) used to
+   * construct new breakers, which silently forgave every model the old ones had
+   * just watched fail — a known-dead model became eligible again the moment
+   * anyone re-probed. State earned by observation should survive the rebuild.
+   */
+  adopt(other) {
+    if (!other) return this;
+    this.failures = other.failures;
+    this.keys = new Set(other.keys);
+    this.openedAt = other.openedAt;
+    this.trips = other.trips;
+    this.lastReason = other.lastReason;
+    this.probeClaimedAt = other.probeClaimedAt;
+    return this;
   }
 }
 
@@ -200,6 +272,43 @@ class ModelChain {
   /** True when no model in the chain will accept a request right now. */
   blocked() {
     return this.current() === null;
+  }
+
+  /**
+   * The model to send to, taking the right to send it.
+   *
+   * `current()` reports; this one commits. When the chain has stepped down to a
+   * half-open model, exactly one concurrent caller gets a model back and the
+   * rest get null — so a recovering model receives one probe rather than one
+   * per day in flight.
+   */
+  admit() {
+    for (const model of this.models) {
+      const breaker = this.breakers.get(model);
+      if (breaker.blocked()) continue;
+      if (breaker.admit()) {
+        this.lastServed = model;
+        return model;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Take over the judgement of a previous chain, model by model.
+   *
+   * A rebuild that forgot this would hand every model a clean breaker, which
+   * reads as "all healthy" seconds after several of them proved otherwise.
+   * Models the new chain does not carry are simply dropped with their state,
+   * which is correct — they are no longer reachable.
+   */
+  adoptFrom(other) {
+    if (!other || !other.breakers) return this;
+    for (const [model, breaker] of this.breakers) {
+      const previous = other.breakers.get(model);
+      if (previous) breaker.adopt(previous);
+    }
+    return this;
   }
 
   /** Record a transient failure against whichever model served the request. */
