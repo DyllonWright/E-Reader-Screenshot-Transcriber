@@ -13,6 +13,7 @@ const { Pace } = require("./lib/geminiPace");
 const { ConstellationRun, markFatal, DEFAULT_MAX_IN_FLIGHT, DEFAULT_ROUNDS } = require("./lib/constellation");
 const { Breaker, ModelChain } = require("./lib/geminiBreaker");
 const modelScout = require("./lib/modelScout");
+const { RingLatch, MINUTE_LIMIT_CEILING_MS, accountOf } = require("./lib/ringLatch");
 
 // Load initial environment
 require("dotenv").config({ path: path.join(__dirname, "..", ".env") });
@@ -77,6 +78,12 @@ const deadKeys = new Set();
 // The fallbacks behind it get DISCOVERED rather than written down, so a
 // withdrawn model drops out without anyone editing a list. See
 // `lib/geminiBreaker.js` and `lib/modelScout.js`.
+// Whether the ring has room left TODAY. The breaker's opposite number: a 503
+// clears by waiting, a daily 429 clears at midnight Pacific and not one moment
+// sooner, so probing before then only spends requests against a quota already
+// gone. See `lib/ringLatch.js`.
+const ringLatch = new RingLatch();
+
 const PRIMARY_MODEL = process.env.GEMINI_MODEL || "gemini-flash-latest";
 const modelCachePath = path.join(pipelineCacheDir, "model-scout.json");
 
@@ -705,6 +712,17 @@ async function generateContentWithRetry(prompt, onStatusUpdate = null, meta = {}
     throw refusal;
   }
 
+  // Same refusal, different fact. An earlier call already walked every key and
+  // found each one out of daily room; walking it again costs one request per
+  // key to reach the answer it already has.
+  if (ringLatch.dry()) {
+    const refusal = new Error(ringLatch.describe());
+    refusal.noRetry = true;
+    refusal.ringDry = true;
+    note(refusal.message);
+    throw refusal;
+  }
+
   // Re-read per attempt below, so a model that trips MID-CALL sends the very
   // next retry somewhere else instead of failing the call.
   let modelName = chain.current();
@@ -717,6 +735,20 @@ async function generateContentWithRetry(prompt, onStatusUpdate = null, meta = {}
   const patience = new geminiRetry.Patience(Math.max(1, keys.size()));
   const startTime = Date.now();
   let contentAttempt = 0;
+
+  // Evidence for the latch, gathered across this call's walk of the ring. A
+  // ring walked because its keys were REVOKED says nothing about tomorrow, and
+  // a 429 naming a short retry delay describes the per-minute ceiling — so the
+  // latch needs to know WHICH keys ran out of room and how they said it.
+  const keysOutOfRoom = new Set();
+  // ACCOUNTS, not keys, and the distinction is the one that decides correctly.
+  // Google meters the free tier per PROJECT, and this ring holds several keys
+  // per account — `sanders.llc147@gmail.com` and `sanders.llc147 #2` draw on
+  // one pool, so two of them going dry is ONE project out of room, not two.
+  // Counting keys would call that evidence of a dry ring while eleven keys
+  // still had room.
+  const accountsOutOfRoom = new Set();
+  let sawMinuteLimit = false;
 
   note(keys.size() > 1
     ? `Contacting Gemini (key "${(keys.active() || {}).label}", ${keys.size()} in the ring)...`
@@ -802,6 +834,10 @@ async function generateContentWithRetry(prompt, onStatusUpdate = null, meta = {}
           deadKeys.add(activeKey);
         } else {
           note(`Key "${keyLabel}" is out of room (${status || "429"}) — rotating rather than waiting out a ceiling that resets tomorrow.`);
+          keysOutOfRoom.add(fingerprint(activeKey));
+          accountsOutOfRoom.add(accountOf(keyLabel));
+          const asked = geminiRetry.retryAfter(apiError);
+          if (asked !== null && asked <= MINUTE_LIMIT_CEILING_MS) sawMinuteLimit = true;
         }
         const next = keys.rotate({ exhausted: activeKey, skip: Array.from(deadKeys) });
         if (next) {
@@ -836,6 +872,26 @@ async function generateContentWithRetry(prompt, onStatusUpdate = null, meta = {}
           await patience.rest();
           continue;
         }
+      }
+
+      // -- the call is giving up; was it the RING that ran out? --------------
+      //
+      // Decided HERE rather than beside the rotation, and that placement is the
+      // whole fix. `Patience.consider` hands back ROTATE only while
+      // `rotations < ringSize - 1`; after that it returns STOP on its own, and
+      // `keys.rotate()` on a thirteen-key ring always finds another candidate
+      // to hand back. So the "ring walked" branch beside the rotation never ran
+      // on a real ring, and a latch placed there never engaged. Every path that
+      // gives up passes through here.
+      if (ringLatch.consider({
+        accountsDry: accountsOutOfRoom.size,
+        keysDry: keysOutOfRoom.size,
+        sawMinuteLimit,
+        ringSize: keys.size()
+      })) {
+        note(ringLatch.describe());
+        apiError.noRetry = true;
+        apiError.ringDry = true;
       }
 
       const durationMs = Date.now() - startTime;
@@ -897,6 +953,8 @@ async function generateContentWithRetry(prompt, onStatusUpdate = null, meta = {}
     // A reply arrived and read as usable, so whatever the chain suspected about
     // this model, it suspected wrongly as of now.
     chain.observeSuccess(modelName);
+    // A key answered, so the ring is not dry whatever an earlier call decided.
+    ringLatch.clear();
 
     const durationMs = Date.now() - startTime;
     const durationSec = parseFloat((durationMs / 1000).toFixed(2));
@@ -1217,6 +1275,7 @@ app.get("/api/status", async (req, res) => {
       // endpoint stopped answering" rather than leaving a person to guess from
       // a run that failed for no visible reason.
       modelHealth: chain.report(),
+      keyRingHealth: ringLatch.report(),
       bookTitle: meta.bookTitle || "",
       recentBooks: Array.isArray(meta.recentBooks) ? meta.recentBooks : [],
       dailyQuotaTarget: meta.dailyQuotaTarget || 50,
@@ -1249,11 +1308,12 @@ app.get("/api/status", async (req, res) => {
 // would rather not wait out the cooldown.
 app.post("/api/reset-model-breaker", async (req, res) => {
   chain.reset();
+  ringLatch.clear();
   console.log("[Model Chain] Cleared by hand.");
   // A person pressing this usually believes something changed, so re-probe the
   // roster rather than trusting a cache written while the model was down.
   if (req.body && req.body.rediscover) await refreshModelChain({ force: true });
-  res.json({ success: true, report: chain.report() });
+  res.json({ success: true, report: chain.report(), keyRing: ringLatch.report() });
 });
 
 // Endpoint to fetch full Gemini API stats and 24hr UTC windows breakdown
