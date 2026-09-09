@@ -6,6 +6,10 @@ A local pipeline that turns a pile of e-reader screenshots into a dated, searcha
 
 📺 **[Watch the usage guide](https://youtu.be/qgqcT_7qKWU)**
 
+![The import step: daily batches, the model picker, and the book settings](docs/screenshot-step1-import.png)
+
+*Step 1. Screenshots land in dated batches, each showing how many pages OCR has already cached. The header names the model doing the work. Every screenshot on this page uses invented books and dates — see [Screenshots](#screenshots).*
+
 ## Why this exists
 
 Reading on a phone produces screenshots. A passage lands, you press the buttons, and the moment goes into the camera roll — hundreds of them, stacked like pressed flowers. The words inside stay locked in pixels: you cannot search them, quote them, link them, or fold them into anything you write later. The archive grows while the reading evaporates.
@@ -126,6 +130,10 @@ flowchart LR
 
 **2 — AI processing.** A live terminal streams every OCR read, each dedup decision, and both Gemini calls as they happen.
 
+![Constellation Run armed, with two text-only days ticked and one skipped](docs/screenshot-constellation.png)
+
+*Constellation Run, off by default, transcribes many text-only days at once — four in flight, the same 12s pace gate, three rounds before it gives up. A day holding illustrations is stepped over rather than blocked on, which is the "skipped — not ready" row above.*
+
 **3 — Review & rename.** Each cropped illustration appears beside its suggested filename in an editable field. Fix anything you dislike before a single file gets written.
 
 **4 — Complete.** Crops write to `output/YYYY-MM-DD Extracted Images/` spaced 100 ms apart, which keeps Windows creation timestamps in true chronological order. The daily note writes to `output/YYYY-MM-DD.md`. One button opens the folder.
@@ -175,6 +183,8 @@ output ceiling, so the lite tier gives up nothing this pipeline uses. Full-flash
 models stay in the chain *behind* the lite ones, for the day the lite tier is the
 one having trouble.
 
+![The model picker in the header, showing the default and a green health dot](docs/screenshot-model-picker.png)
+
 **To change it, use the selector in the header**, beside Dev Stats. Hovering an
 option tells you what that model actually did on a real 50-page batch — *"Answered
 in 33.9s with all 50 pages"* against *"Returned 503"* — rather than leaving you to
@@ -200,6 +210,10 @@ This tool calls one model per stage, and that model carries a free daily request
 | Text transcription | **1 call** per 50 OCR pages — a typical day needs one |
 | Re-running a processed day | **0 calls** — the OCR cache absorbs it |
 
+![The Dev Stats panel: last-run baseline and grouped 24-hour windows](docs/screenshot-dev-stats.png)
+
+*Dev Stats tracks calls, requests, response times and token counts per 24-hour UTC window against a daily target you set yourself.*
+
 Google trimmed free-tier limits considerably at the end of 2025, and the exact ceiling varies per project, so treat your [AI Studio rate-limit page](https://aistudio.google.com/rate-limit) as the authority. The **Dev Stats** panel tracks calls, response times, and token counts per 24-hour UTC window against a daily target you set yourself.
 
 Transient errors and quota errors get told apart, because they want opposite
@@ -224,6 +238,29 @@ batches again.
 
 The Dev Stats panel counts **requests**, not calls: one call that fought through
 a spike sends several, and the gauge shows both (`4 calls, +4 retried`).
+
+## Screenshots
+
+Every screenshot in this README was captured against **invented data**, not a
+real reading history. `/api/status` and `/api/gemini-stats` are intercepted in
+the page before the interface renders, and the book titles, dates, batch counts,
+archive rows, key label and telemetry are all replaced with fabrications — the
+books shown are public-domain titles nobody here was reading.
+
+That is deliberate rather than fussy. This repo already gitignores
+`gemini_stats.json` on the grounds that it "publishes the timestamps of reading
+sessions", and the first capture of the Dev Stats panel — taken before the
+telemetry stub existed — showed real batch dates and real token counts. It
+leaked precisely what that gitignore line protects.
+
+To regenerate them, keep the interception: `scripts/capture-screenshots.js` does
+it for you.
+
+```bash
+npm i -D puppeteer-core   # once; kept out of package.json so a normal install stays small
+npm run dev              # port 3302
+node scripts/capture-screenshots.js
+```
 
 ## CLI mode (legacy)
 

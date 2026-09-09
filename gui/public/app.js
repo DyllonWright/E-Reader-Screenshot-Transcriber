@@ -2054,6 +2054,22 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  /**
+   * Which model actually served the last run, from the run's own record.
+   *
+   * This line used to be the literal string "gemini-flash-latest", which made
+   * the panel report a model the run may never have touched — and reported the
+   * old default for every run after the primary moved to the lite alias on
+   * 2026-09-09. The telemetry already carries the answer per call; a panel whose
+   * job is telling you what happened should read it rather than assume.
+   */
+  function lastRunModel(lastRun) {
+    const calls = (lastRun && lastRun.calls) || [];
+    const names = [...new Set(calls.map(c => c && c.model).filter(Boolean))];
+    if (names.length === 0) return "unrecorded";
+    return names.join(", ");
+  }
+
   function renderDevLastRun(lastRun) {
     if (!devLastRunContainer) return;
     if (!lastRun) {
@@ -2099,7 +2115,7 @@ document.addEventListener("DOMContentLoaded", () => {
         <span><b>Dedup Reduction:</b> ${dedupRed}</span> &bull; 
         <span><b>Words Output:</b> ${totalWords}</span> &bull; 
         <span><b>Prompt Tokens:</b> ${inTokens}</span> &bull; 
-        <span><b>Model:</b> <code>gemini-flash-latest</code></span>
+        <span><b>Model:</b> <code>${lastRunModel(lastRun)}</code></span>
       </div>
     `;
   }
@@ -2179,7 +2195,7 @@ document.addEventListener("DOMContentLoaded", () => {
           <span class="chi-duration ${isError ? 'text-danger' : 'text-brand-cyan'}">${sec}s</span>
         </div>
         <div class="chi-meta">
-          <span>Model: <code>${call.model || 'gemini-flash-latest'}</code></span> &bull; 
+          <span>Model: <code>${call.model || "unrecorded"}</code></span> &bull; 
           <span>Tokens: ${(call.totalTokens || 0).toLocaleString()} (In: ${call.inputTokens || 0}, Out: ${call.outputTokens || 0})</span>
           ${call.itemCount ? ` &bull; <span>Items: ${call.itemCount}</span>` : ''}
           ${isError ? `<div class="chi-err-msg">Error: ${call.error}</div>` : ''}
