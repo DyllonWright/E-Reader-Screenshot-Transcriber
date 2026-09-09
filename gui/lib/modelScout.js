@@ -64,19 +64,55 @@ const OFF_PURPOSE = /(tts|image|audio|video|vision|embed|lyria|banana|omni|deep-
 // vanish without notice, which is the failure this module exists to end.
 const UNSTABLE = /(preview|exp|experimental|latest-\d|test)/i;
 
+// Which half of the flash tier leads: `"lite"` (the default) or `"full"`.
+//
+// Measured 2026-09-09, one identical 50-page batch — the pipeline's real prompt,
+// ~17k input tokens — sent to each model on the same key, minutes apart:
+//
+//   gemini-flash-latest      503   29.5s
+//   gemini-3.8-flash         503    9.4s
+//   gemini-3.7-flash         503   24.0s
+//   gemini-3.6-flash         503  192.6s
+//   gemini-3.5-flash-lite    200   34.8s   14,347 out, 0 thinking, all 50 pages
+//   gemini-flash-lite-latest 200   33.9s   14,603 out, 0 thinking, all 50 pages
+//
+// EVERY full flash refused and BOTH lites answered, which says the split that
+// matters here runs across the tier, not down the version numbers. The reason
+// sits in the `thinking` column: full flash deliberates before it writes, and on
+// a prompt this size that deliberation is what the free tier declines to serve.
+// Lite spends none of it.
+//
+// The work is deterministic reformatting — strip OCR noise, bold a timestamp,
+// join wrapped lines. It has no reasoning in it to reward, so the tier that
+// reasons buys nothing here and costs the run. Both tiers carry the identical
+// 1,048,576-token context and 65,536-token output ceiling, so nothing gets
+// traded away for it.
+//
+// Full flash stays in the chain BEHIND the lites rather than being dropped: on a
+// day the lite tier goes down, a slow answer beats none.
+const DEFAULT_PREFER = "lite";
+
 /**
  * Order candidate model names newest-first, best-tier-first.
  *
  * Pure, so the ranking gets tested against a fixed roster rather than against
  * whatever Google served that morning.
  *
- * The order: higher version wins; at equal version a full `flash` beats a
- * `flash-lite`, because lite trades quality for speed and this pipeline cleans
- * OCR text where quality shows. Aliases (`gemini-flash-latest`) sort LAST here
- * — the caller puts the primary alias at the head of the chain deliberately,
- * and a second copy of it among the fallbacks would waste a probe.
+ * The order: the preferred half of the tier first (see `DEFAULT_PREFER` — lite,
+ * on the 2026-09-09 measurement), then higher version wins within each half.
+ *
+ * That inverts what this function did until 2026-09-09, which read "at equal
+ * version a full `flash` beats a `flash-lite`, because lite trades quality for
+ * speed and this pipeline cleans OCR text where quality shows." The premise was
+ * never tested and the bake-off contradicts both halves of it: lite returned all
+ * fifty pages correctly formatted, and full flash returned nothing at all.
+ *
+ * Aliases (`gemini-flash-latest`) sort LAST here — the caller puts the primary
+ * alias at the head of the chain deliberately, and a second copy of it among the
+ * fallbacks would waste a probe.
  */
-function rankModels(names, { tier = "flash" } = {}) {
+function rankModels(names, { tier = "flash", prefer = DEFAULT_PREFER } = {}) {
+  const wantLite = prefer !== "full";
   const scored = [];
 
   for (const raw of names || []) {
@@ -97,7 +133,14 @@ function rankModels(names, { tier = "flash" } = {}) {
     });
   }
 
+  // The two preferences do not merely mirror each other, and the asymmetry is
+  // the point. Leading with lite rests on a measurement at real prompt size, so
+  // it outranks the version number outright: a 2.5-lite that answers serves this
+  // pipeline better than a 3.8-flash that returns 503. Leading with full rests
+  // on nothing stronger than a preference, so it stays what it always was — a
+  // tie-break WITHIN a version, never a reason to reach past a newer model.
   scored.sort((a, b) => {
+    if (wantLite && a.lite !== b.lite) return b.lite - a.lite;
     if (b.version !== a.version) return b.version - a.version;
     if (a.lite !== b.lite) return a.lite - b.lite;
     return a.name.localeCompare(b.name);
@@ -211,10 +254,26 @@ function healthyFirst(entries, isSlow) {
   return [...quick, ...crawling];
 }
 
-/** True when a cache entry may still be believed. */
-function cacheIsFresh(cache, now, ttlMs, doubtedTtlMs = DEFAULT_DOUBTED_TTL_MS) {
+/**
+ * True when a cache entry may still be believed.
+ *
+ * `want` names the question the cached answer was supposed to answer — which
+ * alias led, and which half of the tier the ranking preferred. A verdict reached
+ * under different terms answers a different question, however recently it was
+ * reached, so it expires the moment the terms change rather than a day later.
+ * Without this, moving the primary to the lite alias would have taken effect
+ * tomorrow: the file written at 11:10 on 2026-09-09 still led with
+ * `gemini-flash-latest` and still had twenty-three hours of credibility left.
+ */
+function cacheIsFresh(cache, now, ttlMs, doubtedTtlMs = DEFAULT_DOUBTED_TTL_MS, want = null) {
   if (!cache || !Array.isArray(cache.chain) || cache.chain.length === 0) return false;
   if (typeof cache.checkedAt !== "number") return false;
+  if (want) {
+    // `undefined` on an older cache file reads as "written before anyone asked",
+    // which is a mismatch — re-probe once and the file carries the terms after.
+    if (cache.primary !== want.primary) return false;
+    if (cache.prefer !== want.prefer) return false;
+  }
   // A verdict recorded while something was failing gets believed briefly; one
   // recorded with everything answering gets believed all day.
   const budget = cache.doubted ? Math.min(doubtedTtlMs, ttlMs) : ttlMs;
@@ -239,6 +298,7 @@ async function discoverChain(io, opts = {}) {
     ttlMs = DEFAULT_TTL_MS,
     doubtedTtlMs = DEFAULT_DOUBTED_TTL_MS,
     tier = "flash",
+    prefer = DEFAULT_PREFER,
     now = Date.now(),
     force = false,
     // The alias the caller wants leading. Probed ALONGSIDE the candidates so
@@ -253,7 +313,7 @@ async function discoverChain(io, opts = {}) {
 
   if (!force && io.readCache) {
     const cache = io.readCache();
-    if (cacheIsFresh(cache, now, ttlMs, doubtedTtlMs)) {
+    if (cacheIsFresh(cache, now, ttlMs, doubtedTtlMs, { primary, prefer })) {
       log(`Model chain from cache (checked ${new Date(cache.checkedAt).toISOString()}): ${cache.chain.join(" → ")}`);
       return {
         chain: cache.chain,
@@ -281,7 +341,7 @@ async function discoverChain(io, opts = {}) {
     return { chain: [], checked: [], degraded: null, cached: false };
   }
 
-  const ranked = rankModels(listed, { tier }).slice(0, limit);
+  const ranked = rankModels(listed, { tier, prefer }).slice(0, limit);
   // The primary goes through the SAME probe as the candidates. One extra
   // request a day, and it is the only way to learn that the alias answers but
   // takes twenty-nine seconds to do it.
@@ -332,7 +392,7 @@ async function discoverChain(io, opts = {}) {
   const doubted = checked.some((c) => !c.ok);
 
   if (io.writeCache && ordered.length > 0) {
-    io.writeCache({ checkedAt: now, chain: ordered, checked, degraded, doubted });
+    io.writeCache({ checkedAt: now, primary, prefer, chain: ordered, checked, degraded, doubted });
   }
   if (doubted) {
     log(`Some candidates failed this check, so the verdict expires in ` +
@@ -348,6 +408,7 @@ module.exports = {
   discoverChain,
   cacheIsFresh,
   DEFAULT_LIMIT,
+  DEFAULT_PREFER,
   DEFAULT_TTL_MS,
   DEFAULT_DOUBTED_TTL_MS,
   DEFAULT_SLOW_FACTOR,

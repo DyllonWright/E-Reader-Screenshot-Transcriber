@@ -15,11 +15,17 @@
 // model stopped answering ANYONE?" — and once several keys agree that it has,
 // no further waiting turns into an answer.
 //
-// THE DISTINCT-KEY RULE IS THE WHOLE DESIGN. A count of failures alone cannot
-// tell a dead model from one unlucky key, and tripping on one key's bad run
-// would break a pipeline whose entire premise involves rotating away from bad
-// keys. Requiring several DIFFERENT keys to fail makes the signal mean what the
-// name says: not "this key struggles" but "the endpoint refuses everyone".
+// TWO WAYS TO REACH THAT VERDICT, because two kinds of evidence arrive.
+//
+// A fault carrying no HTTP status is ambiguous — it could be this key, this
+// machine, this minute — so it needs several DIFFERENT keys to agree before it
+// means anything about the model. A count alone cannot tell a dead model from
+// one unlucky key, and tripping on one key's bad run would break a pipeline
+// whose entire premise involves rotating away from bad keys.
+//
+// A 5xx is not ambiguous. The server named itself, and on 2026-09-09 waiting
+// for corroboration that could never arrive cost a whole run — see
+// `DEFAULT_SATURATION_THRESHOLD` below.
 "use strict";
 
 // Transient request failures before the breaker opens. Set against the real
@@ -32,6 +38,35 @@ const DEFAULT_FAILURE_THRESHOLD = 6;
 // project's quota pool or one bad rotation, and three spread across a ring
 // stops reading as anything but the endpoint.
 const DEFAULT_DISTINCT_KEYS = 3;
+
+// Server-side (5xx) failures against ONE model that open the breaker on their
+// own, however few keys saw them.
+//
+// The distinct-key rule above cannot fire during the outage it was written for,
+// and 2026-09-09 proved it: six Constellation calls, forty-odd requests, every
+// one `503 high demand`, and the breaker never opened — so the chain never
+// stepped past the primary and the fallbacks sat unreachable in exactly the
+// outage they exist for. The mechanism is plain in the telemetry: `rotations 0`
+// on all six. A 503 classifies TRANSIENT, transient never rotates a key, and a
+// ring that never rotates offers exactly ONE distinct key. Three was
+// unreachable by construction.
+//
+// The rule was right about the AMBIGUOUS case and wrong to apply it to every
+// case. A 5xx describes the SERVER: a dry key answers 429, a revoked key
+// answers 403, and Google's own text here names the model — "this model is
+// currently experiencing high demand". No key attribution exists to be confused
+// about, so one key's evidence is the endpoint's evidence.
+//
+// Three, because the retry schedule waits 15s then 30s: the third 5xx lands
+// about 45 seconds in, and the call steps to a fallback there instead of
+// spending its full ten minutes learning the same fact seven more times.
+//
+// Faults carrying NO status — a dropped socket, a DNS failure, `fetch failed` —
+// stay on the distinct-key path deliberately. Those really can belong to this
+// machine rather than to the model, and tripping every model in the chain on
+// one flaky minute of local network would abandon a run that only needed to
+// wait.
+const DEFAULT_SATURATION_THRESHOLD = 3;
 
 // How long the breaker stays open before letting ONE request through to look.
 // Two minutes: long enough that a run stops grinding, short enough that a
@@ -48,15 +83,21 @@ class Breaker {
   constructor({
     failureThreshold = DEFAULT_FAILURE_THRESHOLD,
     distinctKeys = DEFAULT_DISTINCT_KEYS,
+    saturationThreshold = DEFAULT_SATURATION_THRESHOLD,
     cooldownMs = DEFAULT_COOLDOWN_MS,
     now = () => Date.now(),
   } = {}) {
     this.failureThreshold = failureThreshold;
     this.distinctKeys = distinctKeys;
+    this.saturationThreshold = saturationThreshold;
     this.cooldownMs = cooldownMs;
     this.now = now;
 
     this.failures = 0;
+    // Of those failures, the ones the SERVER owned up to with a 5xx. Counted
+    // apart from `failures` because only these carry no key attribution, and so
+    // only these may open the breaker without the distinct-key corroboration.
+    this.serverFailures = 0;
     this.keys = new Set();
     this.openedAt = null;
     this.trips = 0;
@@ -99,6 +140,8 @@ class Breaker {
   observeFailure(keyId, status = null) {
     this.failures += 1;
     if (keyId) this.keys.add(keyId);
+    const serverSide = typeof status === "number" && status >= 500 && status <= 599;
+    if (serverSide) this.serverFailures += 1;
 
     // The probe the cooldown allowed just came back 503 too. Restart the
     // window rather than leaving the breaker half-open, or every subsequent
@@ -112,8 +155,19 @@ class Breaker {
       return true;
     }
 
-    if (this.openedAt === null &&
-        this.failures >= this.failureThreshold &&
+    if (this.openedAt !== null) return false;
+
+    // The model said so itself, repeatedly. No second key needed to confirm a
+    // fact the server stated.
+    if (this.serverFailures >= this.saturationThreshold) {
+      this.openedAt = this.now();
+      this.trips += 1;
+      this.lastReason =
+        `${this.serverFailures} server-side failures${status ? ` (${status})` : ""} in a row — the model is saturated, not the key`;
+      return true;
+    }
+
+    if (this.failures >= this.failureThreshold &&
         this.keys.size >= this.distinctKeys) {
       this.openedAt = this.now();
       this.trips += 1;
@@ -133,6 +187,7 @@ class Breaker {
    */
   observeSuccess() {
     this.failures = 0;
+    this.serverFailures = 0;
     this.keys.clear();
     this.openedAt = null;
     this.lastReason = null;
@@ -208,6 +263,7 @@ class Breaker {
   adopt(other) {
     if (!other) return this;
     this.failures = other.failures;
+    this.serverFailures = other.serverFailures || 0;
     this.keys = new Set(other.keys);
     this.openedAt = other.openedAt;
     this.trips = other.trips;
@@ -375,5 +431,6 @@ module.exports = {
   HALF_OPEN,
   DEFAULT_FAILURE_THRESHOLD,
   DEFAULT_DISTINCT_KEYS,
+  DEFAULT_SATURATION_THRESHOLD,
   DEFAULT_COOLDOWN_MS,
 };

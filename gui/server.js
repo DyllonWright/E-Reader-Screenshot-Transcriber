@@ -73,7 +73,7 @@ const deadKeys = new Set();
 //
 // `geminiRetry` decides how long to wait on one request; the chain decides when
 // waiting has stopped being the answer AND where to go instead. The primary
-// stays the floating `-latest` alias, per the owner on 2026-08-27: "they update
+// stays a floating `-latest` alias, per the owner on 2026-08-27: "they update
 // it so often — I don't want to manually change EVERY api thing every time."
 // The fallbacks behind it get DISCOVERED rather than written down, so a
 // withdrawn model drops out without anyone editing a list. See
@@ -84,7 +84,14 @@ const deadKeys = new Set();
 // gone. See `lib/ringLatch.js`.
 const ringLatch = new RingLatch();
 
-const PRIMARY_MODEL = process.env.GEMINI_MODEL || "gemini-flash-latest";
+// Still a floating `-latest` alias, per the owner on 2026-08-27 ("they update it
+// so often — I don't want to manually change EVERY api thing every time"), and
+// still nothing pinned. Only the TIER moved, on 2026-09-09: the lite alias, not
+// the full one. A 50-page bake-off that day had every full flash answer 503 and
+// both lites answer in ~34s with all fifty pages formatted — the reasoning tier
+// buys nothing on OCR reformatting and is the half the free tier keeps refusing.
+// `lib/modelScout.js` carries the numbers.
+const PRIMARY_MODEL = process.env.GEMINI_MODEL || "gemini-flash-lite-latest";
 const modelCachePath = path.join(pipelineCacheDir, "model-scout.json");
 
 let chain = new ModelChain({ models: [PRIMARY_MODEL] });
@@ -704,6 +711,22 @@ const CONTENT_RETRIES = 3;
 // chain rather than a pin: the alias keeps the lead it earns by auto-updating,
 // and the run steps past it only while it misbehaves. That 404 is also why the
 // fallbacks get discovered instead of written down.
+//
+// Two things that table could not show, both learned 2026-09-09:
+//
+// 1. A TWO-TOKEN PROBE DOES NOT PREDICT A FIFTY-PAGE CALL. That morning's scout
+//    timed `gemini-flash-latest` at 1,082ms and led with it; the six real calls
+//    that followed returned 503 every time. The probe still earns its request —
+//    it catches the 404s and the out-of-tier 429s above — but a model passing it
+//    means only that the model exists for this key, never that it will serve the
+//    batch. Which is why the chain's ORDER now rests on a bake-off at real size
+//    (`lib/modelScout.js`) rather than on probe latency alone.
+//
+// 2. THE TIER SPLIT OUTWEIGHS THE VERSION ORDER. Sending the real 50-page prompt
+//    to each model that day, every full flash refused (`-latest`, 3.8, 3.7, 3.6
+//    — all 503) and both lites answered in about 34 seconds with all fifty pages
+//    formatted and zero thinking tokens spent. So the primary moved to the lite
+//    alias and the ranking now leads with lite.
 
 // `scrubSecrets` comes from `lib/keyRing` so the CLI applies the same guard.
 // It lived here for a while, which meant `processScreenshots.js` wrote raw

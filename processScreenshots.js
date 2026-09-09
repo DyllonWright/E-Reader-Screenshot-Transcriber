@@ -17,7 +17,13 @@ const { Pace } = require("./gui/lib/geminiPace");
 // The alias, matching `PRIMARY_MODEL` in `gui/server.js`. The GUI carries a
 // discovered fallback chain behind it; this legacy CLI does not, so a bad day
 // for the alias wants `GEMINI_MODEL=` set in `.env` for the length of the run.
-const MODEL_NAME = process.env.GEMINI_MODEL || "gemini-flash-latest";
+//
+// The LITE alias since 2026-09-09. One 50-page bake-off that day had every full
+// flash answer 503 (`-latest`, 3.8, 3.7, 3.6) and both lites answer in ~34s with
+// all fifty pages formatted — reformatting OCR text rewards no reasoning, and the
+// reasoning tier is the half the free tier keeps refusing. Same 1M-token context,
+// same 65k output ceiling, so nothing was traded for it. See `lib/modelScout.js`.
+const MODEL_NAME = process.env.GEMINI_MODEL || "gemini-flash-lite-latest";
 const keys = new KeyRing({
   filePath: defaultRingPath(path.join(__dirname, ".env")),
   log: (message) => console.log(`  🔑 ${message}`),

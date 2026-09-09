@@ -46,10 +46,6 @@ const ROSTER_2026_08_27 = [
 console.log("\n== ranking the real 2026-08-27 roster ==");
 {
   const ranked = rankModels(ROSTER_2026_08_27);
-  ok("newest first", ranked[0] === "gemini-3.7-flash", ranked[0]);
-  ok("then 3.6", ranked[1] === "gemini-3.6-flash", ranked[1]);
-  ok("full flash beats lite at the same version",
-    ranked.indexOf("gemini-3.5-flash") < ranked.indexOf("gemini-3.5-flash-lite"), ranked);
   ok("drops preview builds", !ranked.some(n => /preview/.test(n)), ranked);
   ok("drops the alias — the caller heads the chain with it",
     !ranked.includes("gemini-flash-latest"), ranked);
@@ -58,6 +54,36 @@ console.log("\n== ranking the real 2026-08-27 roster ==");
     !ranked.some(n => /omni|banana|lyria|research/.test(n)), ranked);
   ok("keeps the withdrawn 2.5 in the ranking (the PROBE removes it, not the name)",
     ranked.includes("gemini-2.5-flash"), ranked);
+}
+
+console.log("\n== the tier split leads, then the version (2026-09-09 bake-off) ==");
+{
+  // One identical 50-page prompt that day: `-latest`, 3.8, 3.7 and 3.6 all
+  // answered 503, and both lites answered in ~34s with all fifty pages. So the
+  // half of the tier decides before the version number does, and a 2.5-lite that
+  // answers outranks a 3.7-flash that does not.
+  const ranked = rankModels(ROSTER_2026_08_27);
+  ok("a lite leads", /-lite$/.test(ranked[0]), ranked[0]);
+  ok("newest lite first", ranked[0] === "gemini-3.5-flash-lite", ranked[0]);
+  ok("then the next lite down", ranked[1] === "gemini-3.1-flash-lite", ranked[1]);
+  ok("every lite outranks every full flash",
+    ranked.filter(n => /-lite$/.test(n)).length ===
+      ranked.findIndex(n => !/-lite$/.test(n)), ranked);
+  ok("full flash kept BEHIND them rather than dropped — a slow answer beats none",
+    ranked.includes("gemini-3.7-flash") && ranked.includes("gemini-3.6-flash"), ranked);
+  ok("newest-first still holds among the full flash models",
+    ranked.indexOf("gemini-3.7-flash") < ranked.indexOf("gemini-3.6-flash"), ranked);
+}
+
+console.log("\n== prefer:'full' restores the pre-2026-09-09 order ==");
+{
+  // Kept reachable rather than deleted: the tier that reasons is the right lead
+  // for a caller whose work rewards reasoning. This pipeline's does not.
+  const ranked = rankModels(ROSTER_2026_08_27, { prefer: "full" });
+  ok("newest first", ranked[0] === "gemini-3.7-flash", ranked[0]);
+  ok("then 3.6", ranked[1] === "gemini-3.6-flash", ranked[1]);
+  ok("full flash beats lite at the same version",
+    ranked.indexOf("gemini-3.5-flash") < ranked.indexOf("gemini-3.5-flash-lite"), ranked);
 }
 
 console.log("\n== an empty or junk roster ranks to nothing, never throws ==");
@@ -86,7 +112,7 @@ console.log("\n== discovery probes and keeps only what answered ==");
     probe: async (m) => { probed.push(m); return REAL[m] || { ok: true, status: 200, ms: 900 }; },
     readCache: () => null,
     writeCache: () => {},
-  }, { limit: 4, now: 1000 });
+  }, { limit: 4, now: 1000, prefer: "full" });
 
   ok("probed the top 4 only", probed.length === 4, probed);
   ok("probed newest-first", probed[0] === "gemini-3.7-flash", probed);
@@ -103,7 +129,10 @@ console.log("\n== a fresh cache spends no requests at all ==");
 {
   let probes = 0;
   let listed = 0;
-  const cache = { checkedAt: 5000, chain: ["gemini-3.6-flash"], checked: [] };
+  const cache = {
+    checkedAt: 5000, primary: null, prefer: "lite",
+    chain: ["gemini-3.6-flash"], checked: []
+  };
   const out = await discoverChain({
     listModels: async () => { listed++; return ROSTER_2026_08_27; },
     probe: async () => { probes++; return { ok: true, status: 200, ms: 1 }; },
@@ -115,6 +144,53 @@ console.log("\n== a fresh cache spends no requests at all ==");
   ok("no probes", probes === 0);
   ok("served the cached chain", out.chain.join(",") === "gemini-3.6-flash", out.chain);
   ok("says it came from cache", out.cached === true);
+}
+
+console.log("\n== a cache reached under DIFFERENT terms expires at once ==");
+{
+  // 2026-09-09: moving the primary to the lite alias would have taken effect
+  // tomorrow rather than today. The file written that morning still led with
+  // `gemini-flash-latest`, still had twenty-three hours of credibility, and a
+  // TTL cannot tell a stale answer from an answer to another question.
+  const yesterdaysTerms = {
+    checkedAt: 5000, primary: "gemini-flash-latest", prefer: "full",
+    chain: ["gemini-flash-latest", "gemini-3.6-flash"], checked: []
+  };
+  ok("same terms, still fresh",
+    cacheIsFresh(yesterdaysTerms, 6000, 60000, 20000,
+      { primary: "gemini-flash-latest", prefer: "full" }) === true);
+  ok("a different primary makes it stale",
+    cacheIsFresh(yesterdaysTerms, 6000, 60000, 20000,
+      { primary: "gemini-flash-lite-latest", prefer: "full" }) === false);
+  ok("a different preference makes it stale",
+    cacheIsFresh(yesterdaysTerms, 6000, 60000, 20000,
+      { primary: "gemini-flash-latest", prefer: "lite" }) === false);
+  ok("a file written before anyone recorded the terms reads as stale",
+    cacheIsFresh({ checkedAt: 5000, chain: ["x"] }, 6000, 60000, 20000,
+      { primary: "gemini-flash-lite-latest", prefer: "lite" }) === false);
+
+  let probes = 0;
+  const out = await discoverChain({
+    listModels: async () => ROSTER_2026_08_27,
+    probe: async () => { probes++; return { ok: true, status: 200, ms: 900 }; },
+    readCache: () => yesterdaysTerms,
+    writeCache: () => {},
+  }, { now: 6000, ttlMs: 60000, limit: 2, primary: "gemini-flash-lite-latest" });
+  ok("re-probed rather than serving the old terms", probes === 3, probes);
+  ok("leads with the new primary", out.chain[0] === "gemini-flash-lite-latest", out.chain);
+}
+
+console.log("\n== the written cache records the terms it was reached under ==");
+{
+  let written = null;
+  await discoverChain({
+    listModels: async () => ROSTER_2026_08_27,
+    probe: async () => ({ ok: true, status: 200, ms: 900 }),
+    readCache: () => null,
+    writeCache: (data) => { written = data; },
+  }, { now: 7000, limit: 2, primary: "gemini-flash-lite-latest" });
+  ok("recorded the primary", written.primary === "gemini-flash-lite-latest", written.primary);
+  ok("recorded the preference", written.prefer === "lite", written.prefer);
 }
 
 console.log("\n== a stale cache gets re-probed ==");
@@ -169,6 +245,52 @@ console.log("\n== ModelChain: the alias leads, and gets stepped past when it tri
   chain.observeSuccess("gemini-flash-latest");
   ok("and stays there once it answers", chain.current() === "gemini-flash-latest");
   ok("describes normal service again", /answering normally/.test(chain.describe()), chain.describe());
+}
+
+console.log("\n== ModelChain: the 2026-09-09 run, replayed against both rules ==");
+{
+  // What actually happened: six Constellation calls, every request `503 high
+  // demand`, `rotations 0` on all six — a 503 is transient, transient never
+  // rotates, so the breaker only ever saw ONE key. The distinct-key rule needed
+  // three, so it never opened, so the chain never stepped, so every call spent
+  // its full ten minutes on a saturated model with healthy fallbacks one
+  // position behind it.
+  const models = ["gemini-flash-lite-latest", "gemini-3.1-flash-lite"];
+
+  let clock = 0;
+  const underOldRule = new ModelChain({
+    models,
+    breakerOptions: { failureThreshold: 6, distinctKeys: 3, saturationThreshold: Infinity },
+    now: () => clock
+  });
+  for (let i = 0; i < 40; i++) underOldRule.observeFailure("k1", 503, models[0]);
+  ok("the old rule never left the saturated model",
+    underOldRule.current() === models[0], underOldRule.current());
+
+  clock = 0;
+  const chain = new ModelChain({
+    models,
+    breakerOptions: { failureThreshold: 6, distinctKeys: 3, cooldownMs: 120000 },
+    now: () => clock
+  });
+  ok("starts on the primary", chain.current() === models[0], chain.current());
+
+  let requestsSpent = 0;
+  while (chain.current() === models[0] && requestsSpent < 40) {
+    chain.observeFailure("k1", 503, models[0]);
+    requestsSpent++;
+  }
+  ok("steps to the fallback on one key's evidence", chain.current() === models[1], chain.current());
+  ok("after 3 requests rather than the call's whole budget", requestsSpent === 3, requestsSpent);
+  ok("not blocked — the run continues on the fallback", chain.blocked() === false);
+
+  // Which is the point: the request lands, on the model the bake-off measured.
+  chain.observeSuccess(models[1]);
+  ok("the fallback serves", chain.current() === models[1], chain.current());
+
+  // And the primary comes back on its own, as it always did.
+  clock += 120000;
+  ok("primary gets its probe back after the cooldown", chain.current() === models[0], chain.current());
 }
 
 console.log("\n== ModelChain: every model down means blocked ==");
@@ -321,7 +443,7 @@ console.log("\n== discovery probes the primary and returns the measured order ==
     probe: async (m) => { probed.push(m); return MS[m] || { ok: true, status: 200, ms: 900 }; },
     readCache: () => null,
     writeCache: () => {},
-  }, { limit: 4, now: 1000, primary: "gemini-flash-latest" });
+  }, { limit: 4, now: 1000, primary: "gemini-flash-latest", prefer: "full" });
 
   ok("probed the primary first", probed[0] === "gemini-flash-latest", probed);
   ok("probed the primary PLUS the top 4", probed.length === 5, probed.length);
