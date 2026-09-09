@@ -16,7 +16,7 @@ The primary interface is a local **web GUI** (`gui/server.js` + `gui/public/`). 
 *   **Node.js**: Runtime environment.
 *   **express**: Local web server serving the GUI on port `3301`.
 *   **dotenv**: Loads `GEMINI_API_KEY` from `.env`.
-*   **@google/generative-ai**: Official Google Gemini API client (`gemini-flash-latest`).
+*   **@google/generative-ai**: Official Google Gemini API client (`gemini-flash-lite-latest`).
 *   **tesseract.js**: Local multi-worker OCR scheduler.
 *   **jimp**: Pure-JS image loading and bounding-box cropping for illustration extraction.
 
@@ -82,7 +82,7 @@ Place screenshots in `screenshots/`, run the command. Output goes to `output/`.
 
 *   **Screenshot filename pattern:** `Screenshot_YYYYMMDD_HHMMSS_*.jpg` or `.png`
 *   **Header detection (`checkHeaderColors`):** center-column pixels show the header's blue band `#3f4863` (y 6–10%) and green band `#3c5e51` (y 9–14%), matched within RGB distance 25 → text page; either band absent → full-screen illustration. Cached as `isTextPage`; classification no longer reads OCR words.
-*   **Gemini model:** `gemini-flash-latest` — free-tier quota-efficient. Update in **both** `gui/server.js` and `processScreenshots.js` if changing.
+*   **Gemini model:** `gemini-flash-lite-latest` — the LITE tier since 2026-09-09, when a 50-page bake-off had every full flash answer 503 and both lites answer in ~34s. Set `GEMINI_MODEL` in `.env` to change it; `gui/server.js` and `processScreenshots.js` both read it.
 *   **API quota design:** Illustration naming = 1 call/day total (all bundled). Text cleanup = 1–2 calls/day at ≤50 pages per batch.
 *   **Output format:** `# Reading – [[YYYY-MM-DD]]` header, bold `**HH:MM:SS**` timestamp per entry, `![[filename.jpg]]` for illustrations.
 *   **Port:** `3301` for GUI runtime (`run.bat` auto-reclaims port 3301 if an orphaned background process is holding it); dev/agent server runs on `3302` via `npm run dev` (`NO_AUTO_OPEN=1`).

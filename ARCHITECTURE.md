@@ -224,12 +224,31 @@ different reason to stop asking, and they behave oppositely on purpose.
 | `ringLatch.js` | has the RING run out of daily room? | refuse until midnight Pacific |
 | `modelScout.js` | which models exist, and which are healthy? | discover, probe, order, cache |
 
-### The breaker, and why it counts distinct keys
+### The breaker, and the two ways to reach its verdict
 
-Opens only when **6 transient failures span 3 different keys**. A count alone
-cannot tell a dead model from one unlucky key, and this pipeline rotates away
-from unlucky keys constantly. Replaying the real numbers: 6 requests spent, not
-217.
+**A 5xx opens it after 3 failures, on one key alone.** The server named itself:
+a dry key answers 429, a revoked key answers 403, and Google's text here names
+the model — "this model is currently experiencing high demand". No key
+attribution exists to be confused about, so one key's evidence is the endpoint's.
+
+**Anything without a status needs 6 failures across 3 different keys.** A dropped
+socket or a DNS blip really can belong to this machine rather than to the model,
+and tripping every model in the chain on one flaky local minute would abandon a
+run that only needed to wait.
+
+The 5xx path was added 2026-09-09, when the distinct-key rule alone proved
+**unreachable in the outage it was written for**. That run: six Constellation
+calls, ~40 requests, every one `503 high demand`, and `rotations 0` on all six.
+A 503 classifies TRANSIENT, transient never rotates a key, and a ring that never
+rotates shows the breaker exactly ONE key — so three was unreachable by
+construction, the breaker stayed closed all run, and the chain never stepped off
+a saturated primary onto the healthy fallbacks sitting one position behind it.
+Every call spent its full ten minutes instead.
+
+Three, because the retry schedule waits 15s then 30s: the third 5xx lands about
+45 seconds in, and the call steps to a fallback there. Replaying the real
+numbers: 2026-08-27 costs 3 requests rather than 217, and 2026-09-09 steps to a
+working model in 45 seconds rather than failing six days after an hour.
 
 Half-open admits **exactly one** caller. `blocked()` reports; `admit()` commits
 and claims the probe slot. Without that split, four concurrent days all see the
@@ -255,8 +274,40 @@ so a latch placed by the rotation never ran.
 
 A hardcoded fallback list rots exactly like a pinned primary: `gemini-2.5-flash`
 answered `404 no longer available` the day this was written. So the scout asks
-`models.list`, ranks newest-first, probes the top few with an identical
-two-token prompt, keeps what answered, and caches for a day.
+`models.list`, ranks, probes the top few with an identical two-token prompt,
+keeps what answered, and caches for a day.
+
+**The ranking leads with flash-LITE, and the tier split outranks the version
+number.** One identical 50-page batch — the pipeline's real prompt, ~17k input
+tokens — sent to each model on the same key on 2026-09-09:
+
+```
+gemini-flash-latest      503   29.5s
+gemini-3.8-flash         503    9.4s
+gemini-3.7-flash         503   24.0s
+gemini-3.6-flash         503  192.6s
+gemini-3.5-flash-lite    200   34.8s   14,347 out, 0 thinking, all 50 pages
+gemini-flash-lite-latest 200   33.9s   14,603 out, 0 thinking, all 50 pages
+```
+
+Every full flash refused and both lites answered, so the split that matters runs
+across the tier rather than down the version numbers — a 2.5-lite that answers
+outranks a 3.8-flash that does not. The reason sits in the `thinking` column:
+full flash deliberates before it writes, and at this prompt size the free tier
+declines to serve that. The work is deterministic reformatting — strip OCR
+noise, bold a timestamp, join wrapped lines — with no reasoning in it to reward,
+and both tiers carry the identical 1,048,576-token context and 65,536-token
+output ceiling, so nothing gets traded for the change. The primary alias moved
+with it: `gemini-flash-lite-latest`, still floating, still nothing pinned. Full
+flash stays in the chain **behind** the lites — on a day the lite tier goes
+down, a slow answer beats none. Pass `prefer: "full"` to restore newest-first.
+
+**A two-token probe does not predict a fifty-page call.** That morning's scout
+timed `gemini-flash-latest` at 1,082ms and led with it; the six real calls that
+followed all returned 503. The probe still earns its request — it catches the
+404s and the out-of-tier 429s below — but passing it means only that the model
+exists for this key, never that it will serve the batch. Hence a bake-off at
+real size behind the ranking, not probe latency alone.
 
 **Probing is not optional.** `gemini-3.7-flash` appears in the listing and 429s
 on this tier, and a 429 reads as "dry key" everywhere else — an unprobed
@@ -274,6 +325,13 @@ last too: evidence one request old is still evidence.
 **A verdict taken during an outage expires in 20 minutes, not a day.** `3.5-flash`
 answered 503 to one check and 200 to the next, minutes apart; believing the bad
 snapshot for a day would bench a live model.
+
+**The cache is keyed to the terms it was reached under** — which alias led, and
+which half of the tier the ranking preferred — not to its age alone. A verdict
+reached under different terms answers a different question however recently it
+was reached. Without this, moving the primary to the lite alias would have taken
+effect tomorrow: the file written at 11:10 on 2026-09-09 still led with
+`gemini-flash-latest` and still had twenty-three hours of credibility left.
 
 Rebuilding the chain **adopts** the previous breakers. Fresh ones would forgive
 every model the run had just watched fail, so a model proven dead a minute ago
@@ -379,7 +437,7 @@ Cropping logic (separate from detection) uses Jimp to find the bounding box of n
 
 ## Gemini API Quota Strategy
 
-Free tier limit: **20 requests/day** on `gemini-flash-latest` (the GUI's
+Free tier limit: **20 requests/day** on `gemini-flash-lite-latest` (the GUI's
 `dailyQuotaTarget` holds the authoritative number; AI Studio holds the real one).
 
 Calls per processing run:
@@ -391,9 +449,9 @@ through a demand spike sends several requests, and the daily gauge reads
 `totalRequests` — reading `totalCalls` there is what let 2026-07-27 record 4
 calls against 8 real requests and show a 40% day as 20%.
 
-To change the model, update `GEMINI_MODEL` in `gui/server.js` and
-`generateContentWithRetry` in `processScreenshots.js`. Current model:
-`gemini-flash-latest`.
+To change the model, set `GEMINI_MODEL` in `.env` — both `PRIMARY_MODEL` in
+`gui/server.js` and `MODEL_NAME` in `processScreenshots.js` read it. Current
+primary: `gemini-flash-lite-latest`, with the discovered chain behind it.
 
 ---
 

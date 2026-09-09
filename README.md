@@ -89,11 +89,19 @@ flowchart LR
    cd E-Reader-Screenshot-Transcriber
    ```
 
-2. **Add your key** — create `.env` in the project root:
+2. **Add your key** — copy the template and fill in one line:
+   ```bash
+   cp .env.example .env      # PowerShell: copy .env.example .env
    ```
+   ```dotenv
    GEMINI_API_KEY=YOUR_KEY_HERE
    ```
-   You can skip this and paste the key straight into the GUI on first launch instead; it writes `.env` for you.
+   Get a free key, no card required, from [Google AI Studio](https://aistudio.google.com/apikey).
+   You can skip this file entirely and paste the key into the GUI on first launch instead; it writes `.env` for you.
+
+   `.env.example` documents every optional setting too — the key ring, the model
+   override, the port. `.env` itself is gitignored, along with every file the
+   rotation writes beside it, so your key cannot follow a commit out of the repo.
 
    **Several keys?** Label them and comment out the spares. That layout *is* the
    state — on a quota error the pipeline comments the dry key out, uncomments
@@ -105,6 +113,10 @@ flowchart LR
    # Spare account
    #GEMINI_API_KEY=AIza...
    ```
+   One thing worth knowing before you go hunting for a second key: Google meters
+   the free tier **per project, not per key**. Two keys from one Google account
+   draw on one pool and go dry together, so a spare only widens the budget when
+   it comes from a different account.
 
 3. **Double-click `run.bat`.** It installs dependencies on first run, starts the server, and opens the interface. No build step, no global installs.
 
@@ -137,7 +149,39 @@ Timestamps come from the screenshot filenames, so the note reads back in the ord
 
 ## API quota notes
 
-This tool calls `gemini-flash-latest`, which carries a free daily request cap. The pipeline treats that cap as a real constraint:
+### Which model it uses, and why you do not have to choose
+
+**Nothing is pinned, and you should not need to touch this.** On start-up the app
+asks Google which models exist, spends one two-token request on the best few to
+see which actually answer, and keeps the rest as a fallback chain behind the
+leader. A model Google withdraws drops out on its own; a model that starts
+refusing gets stepped past mid-run and picked back up when it recovers. Nothing
+in the repo names a version, so nothing rots.
+
+The default primary is the floating `gemini-flash-lite-latest` alias — **lite,
+deliberately.** Cleaning OCR text is deterministic reformatting: strip the
+battery icon, bold the timestamp, join the wrapped lines. There is no reasoning
+in it to reward, and the reasoning tier is the half of the free tier that keeps
+refusing work. Sending one identical 50-page batch to each model on 2026-09-09:
+
+| model | result |
+|---|---|
+| `gemini-flash-latest`, `3.8`, `3.7`, `3.6` | **503 high demand** — every one |
+| `gemini-flash-lite-latest` | 200 in 33.9s, all 50 pages |
+| `gemini-3.5-flash-lite` | 200 in 34.8s, all 50 pages |
+
+Both tiers carry the identical 1,048,576-token context window and 65,536-token
+output ceiling, so the lite tier gives up nothing this pipeline uses. Full-flash
+models stay in the chain *behind* the lite ones, for the day the lite tier is the
+one having trouble.
+
+To override anyway, set `GEMINI_MODEL` in `.env`. The **Model health** rows in
+the Dev Stats panel show the live chain, which model is serving, and anything
+currently stepped past.
+
+### Quota
+
+This tool calls one model per stage, and that model carries a free daily request cap. The pipeline treats that cap as a real constraint:
 
 | Stage | Cost |
 |---|---|
@@ -154,6 +198,14 @@ countdown the whole way. A **429** on a free key never clears by waiting, so it
 rotates to the next key in `.env` and retries at once. A revoked key gets
 stepped over for the rest of the run, and a malformed request stops immediately
 instead of spending ten minutes proving itself wrong.
+
+Waiting has a limit, though, and knowing when to stop waiting is a separate
+decision. **Three 503s in a row from one model mean the model is saturated, not
+your key** — Google says as much in the error text, and rotating keys against it
+changes nothing. So the run stops waiting after about 45 seconds and moves to the
+next model in the chain, rather than spending its full ten minutes learning the
+same fact seven more times. The saturated model gets a single probe request two
+minutes later and takes the lead back the moment it answers.
 
 Finished transcription batches bank to `.pipeline_cache/` as they land, so a
 failure part-way through a long day resumes instead of paying for the completed
@@ -179,6 +231,14 @@ E-Reader-Screenshot-Transcriber/
 │
 ├── gui/                          ← Local web GUI (Express + vanilla frontend)
 │   ├── server.js                 ← API endpoints, OCR orchestration, Gemini calls, SSE streaming
+│   ├── lib/                      ← Staying up when Gemini does not (`npm test` covers these)
+│   │   ├── keyRing.js            ← which key runs; rotation written back to `.env`
+│   │   ├── geminiRetry.js        ← how long to wait on one request, and whether waiting helps
+│   │   ├── geminiPace.js         ← the 12s gate, held across concurrent callers
+│   │   ├── geminiBreaker.js      ← has this MODEL stopped answering, and where to go instead
+│   │   ├── ringLatch.js          ← has the RING run out of room until midnight Pacific
+│   │   ├── modelScout.js         ← which models exist, which are healthy, in what order
+│   │   └── constellation.js      ← many text-only days at once: concurrency, rounds, cancellation
 │   └── public/
 │       ├── index.html            ← Four-step stepper interface
 │       ├── style.css             ← Glassmorphic dark theme over an animated cosmic canvas
@@ -193,6 +253,7 @@ E-Reader-Screenshot-Transcriber/
 ├── .pipeline_cache/              ← Per-date pipeline state, allows resuming (git-ignored)
 ├── meta.json                     ← Book title, recent books, illustration hints (git-ignored)
 ├── gemini_stats.json             ← API timing/token log by UTC window (git-ignored)
+├── .env.example                  ← Template + every optional setting, documented (tracked)
 ├── .env                          ← the GEMINI_API_KEY ring (git-ignored, with .env.bak/.env.tmp)
 ├── processScreenshots.js         ← Legacy CLI entrypoint
 ├── run.bat                       ← One-click launcher
@@ -208,7 +269,7 @@ E-Reader-Screenshot-Transcriber/
 | `express` | Local server behind the GUI |
 | `tesseract.js` | On-device OCR, multi-worker scheduler |
 | `jimp` | Pure-JS image loading and bounding-box cropping |
-| `@google/generative-ai` | Gemini client (`gemini-flash-latest`) |
+| `@google/generative-ai` | Gemini client (`gemini-flash-lite-latest`) |
 | `dotenv` | Reads `GEMINI_API_KEY` from `.env` |
 
 Further architecture notes live in [ARCHITECTURE.md](ARCHITECTURE.md).
