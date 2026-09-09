@@ -12,6 +12,7 @@ const geminiRetry = require("./lib/geminiRetry");
 const { Pace } = require("./lib/geminiPace");
 const { ConstellationRun, markFatal, DEFAULT_MAX_IN_FLIGHT, DEFAULT_ROUNDS } = require("./lib/constellation");
 const { Breaker, ModelChain } = require("./lib/geminiBreaker");
+const quality = require("./lib/transcriptQuality");
 const modelScout = require("./lib/modelScout");
 const { RingLatch, MINUTE_LIMIT_CEILING_MS, accountOf } = require("./lib/ringLatch");
 
@@ -752,6 +753,122 @@ const CONTENT_RETRIES = 3;
 //    formatted and zero thinking tokens spent. So the primary moved to the lite
 //    alias and the ranking now leads with lite.
 
+
+
+/**
+ * The quality gate for one transcription batch: when to re-ask, and what to fix
+ * for free.
+ *
+ * Returns the three pieces `generateContentWithRetry` and its caller need, built
+ * from ONE place so the single-day path and the Constellation path cannot drift
+ * apart on it.
+ *
+ * The ordering is the whole design, and it comes from the daily request budget.
+ * A re-ask costs one of roughly twenty requests and may return just as mangled —
+ * flash-lite produced 69 uncorrected pipes across an entire day's prompt, so
+ * asking the same model the same question is not obviously the fix. Meanwhile
+ * `|` → `I` in word position is not a judgement call. So:
+ *
+ *   1. `validate` asks what would REMAIN after the free repairs. Only a
+ *      remainder worth a request triggers one.
+ *   2. `sharpen` makes that request a better one, naming the artifact rather
+ *      than restating the principle.
+ *   3. `accept` runs the free repairs on whatever finally arrives, so the
+ *      artifacts never reach the file even when the re-asks are exhausted or
+ *      the budget says no.
+ *
+ * `chunk` is the OCR source, and it is passed to every check on purpose: a model
+ * that INVENTS punctuation cannot be caught by reading its output alone. The
+ * 2026-09-05 dashes looked like perfectly ordinary dialogue formatting until
+ * they were compared against a source that had none.
+ */
+function transcriptionGuards(date, chunk, expectedEntries, note = () => {}) {
+  let complaints = [];
+
+  return {
+    validate: (text) => {
+      if (!text || !text.trim()) return "empty reply";
+
+      // Judge the repaired text, not the raw text. Complaining about something
+      // that is about to be fixed for free would spend a request to buy nothing.
+      const repaired = quality.repair(text, chunk);
+      const opts = { expectedEntries };
+      if (!quality.worthReasking(repaired, chunk, opts)) {
+        complaints = [];
+        return null;
+      }
+      complaints = quality.inspect(text, chunk, opts).complaints;
+      return complaints.join("; ") || "unusable formatting";
+    },
+
+    sharpen: () => quality.sharpen(buildTranscriptionPrompt(date, chunk), complaints),
+
+    /** The free repairs, applied to whatever finally came back. */
+    accept: (text) => {
+      const before = quality.inspect(text, chunk, { expectedEntries });
+      const repaired = quality.repair(text, chunk);
+      if (before.complaints.length) {
+        const after = quality.inspect(repaired, chunk, { expectedEntries });
+        const fixed = before.complaints.length - after.complaints.length;
+        if (fixed > 0) {
+          note(`Cleaned up ${before.counts.pipes} stray "|", ${before.counts.rules} invented rule(s) and ` +
+               `${before.fabricated ? before.counts.dashLed : 0} invented dash(es) without spending a call.`);
+        }
+      }
+      return repaired;
+    }
+  };
+}
+
+/**
+ * The transcription prompt, in ONE place.
+ *
+ * It lived twice — identical copies in the single-day path and the
+ * Constellation path — which is the arrangement this repo has already been
+ * burned by: "a policy spelled twice drifts". Fixing the 2026-09-05 wording
+ * below in one copy and not the other would have been the obvious next bug.
+ *
+ * ## What changed on 2026-09-09, and why
+ *
+ * Rule 2 used to read "Preserve line breaks for dialogue (e.g., lines starting
+ * with \"-\")". Read as intended it says *keep what is there*. Read by
+ * flash-lite it said *dialogue is marked with a dash* — and the model duly
+ * ADDED one to 115 lines of `output/2026-09-05.md`, in a book whose raw OCR
+ * contains no dash-led line anywhere. An instruction that describes a format by
+ * example invites the model to impose the example.
+ *
+ * So the rules now say what NOT to invent, in the model's own failure
+ * vocabulary. Naming the artifact beats restating the principle: the old prompt
+ * already said "Remove all OCR errors" and got 69 uncorrected pipes back.
+ */
+function buildTranscriptionPrompt(date, chunk) {
+  return `You are an OCR cleanup and formatting assistant for e-reader screenshots. I have a batch of texts for a specific day, and your task is to clean them up and format them.
+
+You are TRANSCRIBING, not editing. Reproduce what the page says. Never add
+punctuation, markers, or structure the source does not contain.
+
+For each text entry provided, follow these rules:
+1.  **Cleanup:** Remove OCR errors, stray characters, and any user interface elements (page numbers, battery icons, clock times, app chrome) that are not part of the main text.
+    *   The OCR reads a capital "I" as "|" constantly. Write "I". The character "|" must not appear anywhere in your reply.
+    *   Delete stray single characters stranded between words (\u00a5, @, %, \\, /, <, >) — they are interface furniture, not text.
+2.  **Formatting:**
+    *   The entire passage for a single screenshot should be on one line, with no internal newlines, UNLESS the source itself breaks the line for dialogue or a list.
+    *   Join paragraphs that were split across multiple lines into a single line.
+    *   Do NOT add a dash, hyphen, or bullet to the start of any line. If the source quotes dialogue plainly ("Come, Anna," she said), reproduce it plainly. Only keep a leading dash where the source has one.
+3.  **Output Structure:**
+    *   The timestamp must be on its own line and in **bold** (e.g., **HH:MM:SS**).
+    *   The cleaned-up text must start on the very next line.
+    *   Separate each complete entry (timestamp and text) with ONE BLANK LINE.
+    *   Do NOT insert "---", "***", or any horizontal rule between entries. A blank line is the only separator.
+4.  **Special Entries:** If an entry contains "[IMAGE: filename.jpg]", preserve this line exactly as "[IMAGE: filename.jpg]" under its bold timestamp. Do not remove, translate, or alter it.
+
+Here is the batch of texts for the date ${date}. Each entry is separated by "---" and includes a timestamp.
+---
+${chunk}
+---
+Return ONLY the formatted text, with every timestamped entry the batch contains, in order. Do not add any extra titles, commentary, or introductions.`;
+}
+
 // `scrubSecrets` comes from `lib/keyRing` so the CLI applies the same guard.
 // It lived here for a while, which meant `processScreenshots.js` wrote raw
 // error text into the same stats file — a guard half the callers apply.
@@ -1015,6 +1132,20 @@ async function generateContentWithRetry(prompt, onStatusUpdate = null, meta = {}
       if (complaint) {
         contentAttempt += 1;
         if (contentAttempt < CONTENT_RETRIES) {
+          // Ask a BETTER question, not merely the same one again.
+          //
+          // The old loop resent the identical prompt, which assumes the reply
+          // was bad luck. The 2026-09-05 failures were not luck: the prompt
+          // asked for something the model consistently misread, and it returned
+          // 69 uncorrected pipes across a whole day. `meta.sharpen` hands the
+          // caller the complaint so the next attempt can name the artifact.
+          if (typeof meta.sharpen === "function") {
+            const sharper = meta.sharpen(complaint, contentAttempt);
+            if (sharper && typeof sharper === "string") {
+              prompt = sharper;
+              note(`Re-asking with the specific problem spelled out.`);
+            }
+          }
           note(`Gemini returned an unusable reply (${complaint}) — attempt ${contentAttempt + 1}/${CONTENT_RETRIES}.`);
           await geminiRetry.sleep(2000 * contentAttempt);
           continue;
@@ -1927,25 +2058,11 @@ Return ONLY a JSON array of objects with this exact structure (no markdown fence
 
       sendEvent("log", `  → Contacting Gemini for batch ${batchLabel}...`);
 
-      const prompt = `You are an OCR cleanup and formatting assistant for e-reader screenshots. I have a batch of texts for a specific day, and your task is to clean them up and format them.
-
-For each text entry provided, follow these rules:
-1.  **Cleanup:** Remove all OCR errors, stray characters, and any user interface elements (like page numbers, battery icons, or clock times) that are not part of the main text.
-2.  **Formatting:**
-    *   The entire passage for a single screenshot should be on one line, with no internal newlines, UNLESS it is dialogue or a list.
-    *   Preserve line breaks for dialogue (e.g., lines starting with "-") and for list items.
-    *   Join paragraphs that were split across multiple lines into a single line.
-3.  **Output Structure:**
-    *   The timestamp must be on its own line and in **bold** (e.g., **HH:MM:SS**).
-    *   The cleaned-up text must start on the very next line.
-    *   Separate each complete entry (timestamp and text) with a single blank line.
-4.  **Special Entries:** If an entry contains "[IMAGE: filename.jpg]", preserve this line exactly as "[IMAGE: filename.jpg]" under its bold timestamp. Do not remove, translate, or alter it.
-
-Here is the batch of texts for the date ${date}. Each entry is separated by "---" and includes a timestamp.
----
-${chunk}
----
-Return ONLY the formatted text. Do not add any extra titles, commentary, or introductions.`;
+      const prompt = buildTranscriptionPrompt(date, chunk);
+      const guards = transcriptionGuards(
+        date, chunk, Math.min(GEMINI_BATCH_SIZE, ocrResults.length - i),
+        (m) => sendEvent("log", `  [Gemini Batch ${batchLabel}] ${m}`)
+      );
 
       try {
         const { responseText, callStat } = await generateContentWithRetry(prompt, (statusMsg) => {
@@ -1954,11 +2071,12 @@ Return ONLY the formatted text. Do not add any extra titles, commentary, or intr
         }, {
           type: "transcription",
           itemCount: Math.min(GEMINI_BATCH_SIZE, ocrResults.length - i),
-          validate: (text) => (text && text.trim() ? null : "empty reply"),
+          validate: guards.validate,
+          sharpen: guards.sharpen,
         });
 
         if (callStat) processCallStats.push(callStat);
-        const text = responseText.trim();
+        const text = guards.accept(responseText);
         formattedTextParts.push(text);
         // Banked before the next batch goes out, so whatever kills batch N+1
         // cannot take batch N with it.
@@ -2545,36 +2663,23 @@ async function transcribeTextOnlyDate(date, emit = () => {}) {
 
       emit("date-progress", `batch ${batchLabel}/${totalBatches} in flight`, { date, batch: batchLabel, totalBatches });
 
-      const prompt = `You are an OCR cleanup and formatting assistant for e-reader screenshots. I have a batch of texts for a specific day, and your task is to clean them up and format them.
-
-For each text entry provided, follow these rules:
-1.  **Cleanup:** Remove all OCR errors, stray characters, and any user interface elements (like page numbers, battery icons, or clock times) that are not part of the main text.
-2.  **Formatting:**
-    *   The entire passage for a single screenshot should be on one line, with no internal newlines, UNLESS it is dialogue or a list.
-    *   Preserve line breaks for dialogue (e.g., lines starting with "-") and for list items.
-    *   Join paragraphs that were split across multiple lines into a single line.
-3.  **Output Structure:**
-    *   The timestamp must be on its own line and in **bold** (e.g., **HH:MM:SS**).
-    *   The cleaned-up text must start on the very next line.
-    *   Separate each complete entry (timestamp and text) with a single blank line.
-4.  **Special Entries:** If an entry contains "[IMAGE: filename.jpg]", preserve this line exactly as "[IMAGE: filename.jpg]" under its bold timestamp. Do not remove, translate, or alter it.
-
-Here is the batch of texts for the date ${date}. Each entry is separated by "---" and includes a timestamp.
----
-${chunk}
----
-Return ONLY the formatted text. Do not add any extra titles, commentary, or introductions.`;
+      const prompt = buildTranscriptionPrompt(date, chunk);
+      const guards = transcriptionGuards(
+        date, chunk, Math.min(GEMINI_BATCH_SIZE, ocrResults.length - i),
+        (m) => log(`batch ${batchLabel}/${totalBatches} — ${m}`)
+      );
 
       const { responseText, callStat } = await generateContentWithRetry(prompt, (statusMsg) => {
         log(`batch ${batchLabel}/${totalBatches} — ${statusMsg}`);
       }, {
         type: "transcription",
         itemCount: Math.min(GEMINI_BATCH_SIZE, ocrResults.length - i),
-        validate: (text) => (text && text.trim() ? null : "empty reply"),
+        validate: guards.validate,
+        sharpen: guards.sharpen,
       });
 
       if (callStat) callStats.push(callStat);
-      const text = responseText.trim();
+      const text = guards.accept(responseText);
       formattedTextParts.push(text);
       // Banked before the next batch goes out, so a round that dies later keeps
       // what this one already paid for.
