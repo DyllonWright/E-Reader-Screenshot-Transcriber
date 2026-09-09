@@ -5,7 +5,7 @@
 // against a tidy invention.
 "use strict";
 
-const { rankModels, discoverChain, cacheIsFresh, orderByHealth } = require("../modelScout");
+const { rankModels, discoverChain, cacheIsFresh, orderByHealth, modelNote } = require("../modelScout");
 const { ModelChain } = require("../geminiBreaker");
 
 let pass = 0;
@@ -322,15 +322,73 @@ console.log("\n== the degraded-but-200 alias: slow never trips a breaker ==");
     { model: "gemini-3.6-flash", ok: true, ms: 1072 },
     { model: "gemini-3.5-flash-lite", ok: true, ms: 11288 },
   ];
-  const out = orderByHealth({ primary: "gemini-flash-latest", checked: REAL });
-  ok("stops leading with the slow alias", out.chain[0] === "gemini-3.6-flash", out.chain);
+
+  // Pinned (the default since 2026-09-09): still MEASURED, still reported, no
+  // longer acted on. The owner picked this primary; slowness is a thing to tell
+  // them about, not a reason to quietly serve something else.
+  const pinned = orderByHealth({ primary: "gemini-flash-latest", checked: REAL });
+  ok("keeps the lead", pinned.chain[0] === "gemini-flash-latest", pinned.chain);
+  ok("still reports the measurement", pinned.degraded.factor === 27.2, pinned.degraded);
+  ok("names both sides of the comparison",
+    pinned.degraded.bestModel === "gemini-3.6-flash" && pinned.degraded.ms === 29160,
+    pinned.degraded);
+  ok("says it led anyway, so a banner can word it correctly",
+    pinned.degraded.led === true, pinned.degraded);
+  ok("the quick fallback still sits next in line",
+    pinned.chain[1] === "gemini-3.6-flash", pinned.chain);
+  ok("and the crawling fallback still sinks behind it",
+    pinned.chain[2] === "gemini-3.5-flash-lite", pinned.chain);
+
+  // Unpinned: the pre-2026-09-09 behaviour, kept reachable.
+  const out = orderByHealth({ primary: "gemini-flash-latest", checked: REAL, pinPrimary: false });
+  ok("unpinned, stops leading with the slow alias", out.chain[0] === "gemini-3.6-flash", out.chain);
   ok("keeps it in the chain rather than dropping it",
     out.chain.includes("gemini-flash-latest"), out.chain);
   ok("puts it LAST, behind every healthy model",
     out.chain[out.chain.length - 1] === "gemini-flash-latest", out.chain);
   ok("reports the measurement that decided it", out.degraded.factor === 27.2, out.degraded);
-  ok("names both sides of the comparison",
-    out.degraded.bestModel === "gemini-3.6-flash" && out.degraded.ms === 29160, out.degraded);
+  ok("and says it did NOT lead", out.degraded.led === false, out.degraded);
+}
+
+console.log("\n== pinning does not protect a primary that FAILED its probe ==");
+{
+  // Answering slowly and not answering are different claims. Only the second
+  // one says the chain should go somewhere else, and pinning does not touch it.
+  const out = orderByHealth({
+    primary: "gemini-flash-lite-latest",
+    checked: [
+      { model: "gemini-flash-lite-latest", ok: false, status: 503, ms: null },
+      { model: "gemini-3.1-flash-lite", ok: true, ms: 1200 },
+    ]
+  });
+  ok("a failed probe still loses the lead, pinned or not",
+    out.chain[0] === "gemini-3.1-flash-lite", out.chain);
+  ok("demoted, never dropped",
+    out.chain[out.chain.length - 1] === "gemini-flash-lite-latest", out.chain);
+  ok("reported as no answer", out.degraded.reason === "no answer", out.degraded);
+  ok("and did not lead", out.degraded.led === false, out.degraded);
+}
+
+console.log("\n== the 2026-09-09 lite alias: why the slow rule stopped reordering ==");
+{
+  // What the measurement actually showed that day, and the reason for the pin:
+  //
+  //   gemini-flash-lite-latest   two-token probe     33.3s
+  //   gemini-flash-lite-latest   REAL 50-page batch  33.9s, all fifty pages
+  //
+  // Near-identical, so the latency is fixed overhead in front of the request
+  // rather than a model grinding — the probe predicted nothing about the batch.
+  // Under the old rule the owner's chosen default lost the lead over that, for
+  // no measured benefit.
+  const checked = [
+    { model: "gemini-flash-lite-latest", ok: true, ms: 33335 },
+    { model: "gemini-2.5-flash-lite", ok: true, ms: 571 },
+    { model: "gemini-3.1-flash-lite", ok: true, ms: 7870 },
+  ];
+  const out = orderByHealth({ primary: "gemini-flash-lite-latest", checked });
+  ok("the owner's default still leads", out.chain[0] === "gemini-flash-lite-latest", out.chain);
+  ok("58.4x slower, and reported as such", out.degraded.factor === 58.4, out.degraded);
+  ok("flagged as leading anyway", out.degraded.led === true, out.degraded);
 }
 
 console.log("\n== a healthy alias keeps the lead ==");
@@ -443,7 +501,7 @@ console.log("\n== discovery probes the primary and returns the measured order ==
     probe: async (m) => { probed.push(m); return MS[m] || { ok: true, status: 200, ms: 900 }; },
     readCache: () => null,
     writeCache: () => {},
-  }, { limit: 4, now: 1000, primary: "gemini-flash-latest", prefer: "full" });
+  }, { limit: 4, now: 1000, primary: "gemini-flash-latest", prefer: "full", pinPrimary: false });
 
   ok("probed the primary first", probed[0] === "gemini-flash-latest", probed);
   ok("probed the primary PLUS the top 4", probed.length === 5, probed.length);
@@ -488,6 +546,80 @@ console.log("\n== comparable speeds keep newest-first order ==");
   });
   ok("nothing reshuffled when everything answers promptly",
     out.chain.join(",") === "gemini-flash-latest,gemini-3.6-flash,gemini-3.5-flash", out.chain);
+}
+
+console.log("\n== a primary that is ALSO a candidate gets probed once ==");
+{
+  // While the primary was always a `-latest` alias this could not happen: the
+  // ranking drops aliases. The header selector lets a person pick a concrete
+  // model, and on 2026-09-09 picking `gemini-3.5-flash-lite` probed it twice in
+  // one round \u2014 a request spent learning what the line above had just learned.
+  const probed = [];
+  const out = await discoverChain({
+    listModels: async () => ROSTER_2026_08_27,
+    probe: async (m) => { probed.push(m); return { ok: true, status: 200, ms: 900 }; },
+    readCache: () => null,
+    writeCache: () => {},
+  }, { limit: 3, now: 1000, primary: "gemini-3.5-flash-lite" });
+
+  const seen = probed.filter((m) => m === "gemini-3.5-flash-lite");
+  ok("probed the chosen model exactly once", seen.length === 1, probed);
+  ok("no duplicates anywhere in the round",
+    new Set(probed).size === probed.length, probed);
+  ok("it still leads the chain", out.chain[0] === "gemini-3.5-flash-lite", out.chain);
+  ok("and appears once in the chain too",
+    out.chain.filter((m) => m === "gemini-3.5-flash-lite").length === 1, out.chain);
+}
+
+console.log("\n== the selector's hover hints say what each model DID ==");
+{
+  // The hints exist because a model name tells a person nothing. Every verdict
+  // traces to the 2026-09-09 bake-off — one identical 50-page batch per model.
+  const lite = modelNote("gemini-flash-lite-latest", { isDefault: true });
+  ok("the default reads good", lite.verdict === "good", lite);
+  ok("marked as measured, not guessed", lite.measured === true, lite);
+  ok("says it is the default", /default/i.test(lite.note), lite.note);
+  ok("quotes the time it actually took", /33\.9s/.test(lite.note), lite.note);
+
+  const full = modelNote("gemini-3.8-flash");
+  ok("3.8 reads poor", full.verdict === "poor", full);
+  ok("names the 503 rather than hinting at it", /503/.test(full.note), full.note);
+  ok("explains why full flash fails this job", /deliberates/.test(full.note), full.note);
+  ok("does not claim to be the default", !/default/i.test(full.note), full.note);
+
+  const mixed = modelNote("gemini-2.5-flash-lite");
+  ok("the lite that failed reads mixed, not good", mixed.verdict === "mixed", mixed);
+  ok("names both halves of what it did",
+    /0\.6s/.test(mixed.note) && /503/.test(mixed.note), mixed.note);
+
+  // Every full-flash model in the bake-off failed, so none may read good.
+  for (const m of ["gemini-flash-latest", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"]) {
+    ok(`${m} never reads good`, modelNote(m).verdict === "poor", modelNote(m));
+  }
+}
+
+console.log("\n== a model nobody measured gets a guess, labelled as one ==");
+{
+  // Google ships models faster than anyone re-runs a bake-off, so the untested
+  // case is the common one over time. A guess presented AS a guess beats an
+  // empty tooltip, and beats a confident sentence nobody measured.
+  const newLite = modelNote("gemini-4.2-flash-lite");
+  ok("unknown rather than good", newLite.verdict === "unknown", newLite);
+  ok("says it was not measured", newLite.measured === false, newLite);
+  ok("admits it in the text", /not measured/i.test(newLite.note), newLite.note);
+  ok("still passes on what the tier did", /lite/i.test(newLite.note), newLite.note);
+
+  const newFull = modelNote("gemini-4.2-flash");
+  ok("an untested full flash is unknown, not poor", newFull.verdict === "unknown", newFull);
+  ok("but carries the warning the measurement earned",
+    /returned 503/.test(newFull.note), newFull.note);
+
+  const alien = modelNote("some-other-model");
+  ok("something off-roster claims nothing", alien.verdict === "unknown", alien);
+  ok("and says so", /Nothing is known/.test(alien.note), alien.note);
+
+  ok("a models/ prefix resolves the same", modelNote("models/gemini-3.8-flash").verdict === "poor");
+  ok("junk never throws", modelNote(null).verdict === "unknown" && modelNote("").verdict === "unknown");
 }
 
 console.log(`\n${pass} passed, ${fail} failed\n`);

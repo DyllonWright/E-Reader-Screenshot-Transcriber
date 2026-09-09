@@ -91,10 +91,30 @@ const ringLatch = new RingLatch();
 // both lites answer in ~34s with all fifty pages formatted — the reasoning tier
 // buys nothing on OCR reformatting and is the half the free tier keeps refusing.
 // `lib/modelScout.js` carries the numbers.
-const PRIMARY_MODEL = process.env.GEMINI_MODEL || "gemini-flash-lite-latest";
+// This project's go-to, and the value the selector in the header calls "default".
+//
+// A floating `-latest` alias, so it follows Google's releases without an edit
+// here — and the LITE alias since 2026-09-09, when a 50-page bake-off had every
+// full-flash model answer 503 while both lites answered in ~34s with all fifty
+// pages. `lib/modelScout.js` carries the table.
+const DEFAULT_PRIMARY_MODEL = "gemini-flash-lite-latest";
+
+/**
+ * The model to lead with, in precedence order.
+ *
+ * `GEMINI_MODEL` wins because a person who set an env var meant it and would be
+ * puzzled by a GUI quietly overriding it — the selector reports itself as locked
+ * in that case rather than pretending to work. Otherwise the header selector's
+ * saved choice, and otherwise this project's default.
+ */
+function primaryModel() {
+  if (process.env.GEMINI_MODEL) return process.env.GEMINI_MODEL;
+  const chosen = (readMeta().primaryModel || "").trim();
+  return chosen || DEFAULT_PRIMARY_MODEL;
+}
 const modelCachePath = path.join(pipelineCacheDir, "model-scout.json");
 
-let chain = new ModelChain({ models: [PRIMARY_MODEL] });
+let chain = new ModelChain({ models: [primaryModel()] });
 
 // Set when the primary answers but far slower than a fallback does. NOT a
 // breaker state — a slow model still succeeds, so nothing trips. It exists
@@ -125,6 +145,10 @@ async function refreshModelChain(opts = {}) {
 async function doRefreshModelChain({ force = false } = {}) {
   const apiKey = keys.key() || process.env.GEMINI_API_KEY || "";
   if (!apiKey) return chain;
+
+  // Read ONCE per run. Reading it per use would let a save landing mid-discovery
+  // probe one primary and build the chain around another.
+  const primary = primaryModel();
 
   const io = {
     log: (message) => console.log(`[Model Scout] ${message}`),
@@ -168,11 +192,11 @@ async function doRefreshModelChain({ force = false } = {}) {
     // models when measurably degraded — so nothing here re-sorts it.
     const { chain: discovered, degraded } = await modelScout.discoverChain(io, {
       force,
-      primary: PRIMARY_MODEL
+      primary
     });
     const models = discovered.length
-      ? [...new Set([...discovered, PRIMARY_MODEL])]
-      : [PRIMARY_MODEL];
+      ? [...new Set([...discovered, primary])]
+      : [primary];
     // Carry the OLD chain's judgement across. Building fresh breakers here
     // would forgive every model the run had just watched fail, so a model
     // proven dead a minute ago would go back into rotation because somebody
@@ -283,12 +307,12 @@ function readMeta() {
   if (fs.existsSync(metaFilePath)) {
     try {
       const data = JSON.parse(fs.readFileSync(metaFilePath, "utf8"));
-      return { bookTitle: "", imageContexts: {}, recentBooks: [], dailyQuotaTarget: 50, ...data };
+      return { bookTitle: "", imageContexts: {}, recentBooks: [], dailyQuotaTarget: 50, primaryModel: "", ...data };
     } catch (err) {
       console.error("Error reading meta.json, resetting:", err);
     }
   }
-  return { bookTitle: "", imageContexts: {}, recentBooks: [], dailyQuotaTarget: 50 };
+  return { bookTitle: "", imageContexts: {}, recentBooks: [], dailyQuotaTarget: 50, primaryModel: "" };
 }
 
 function writeMeta(data) {
@@ -1343,6 +1367,28 @@ app.get("/api/status", async (req, res) => {
       // endpoint stopped answering" rather than leaving a person to guess from
       // a run that failed for no visible reason.
       modelHealth: { ...chain.report(), degraded: modelDegraded },
+      // What the header selector renders: what is set, what "default" means, and
+      // whether an env var has taken the decision out of the GUI's hands.
+      modelChoice: {
+        current: primaryModel(),
+        default: DEFAULT_PRIMARY_MODEL,
+        lockedByEnv: Boolean(process.env.GEMINI_MODEL),
+        // Every model worth offering: whatever the scout probed this session,
+        // plus the default, plus the current pick. Discovered rather than
+        // listed, so a model Google ships appears here without an edit.
+        options: [...new Set([
+          DEFAULT_PRIMARY_MODEL,
+          primaryModel(),
+          ...(chain.report().models || []).map((m) => m.model)
+        ])].filter(Boolean).map((model) => ({
+          model,
+          isDefault: model === DEFAULT_PRIMARY_MODEL,
+          // What this model actually did on a real 50-page batch, for the
+          // selector's hover. `modelScout` owns the measurements; the GUI
+          // just renders them.
+          ...modelScout.modelNote(model, { isDefault: model === DEFAULT_PRIMARY_MODEL })
+        }))
+      },
       keyRingHealth: ringLatch.report(),
       bookTitle: meta.bookTitle || "",
       recentBooks: Array.isArray(meta.recentBooks) ? meta.recentBooks : [],
@@ -1366,6 +1412,53 @@ app.get("/api/status", async (req, res) => {
       totalUncached,
       dailyQuotaTarget: meta.dailyQuotaTarget || 50,
       lastRunStats: statsData.lastRun || null
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * Set which model leads, from the header selector.
+ *
+ * Saves to `meta.json` beside the book title, so the choice survives a restart,
+ * then re-probes: the cached verdict was reached under the OLD primary and the
+ * scout treats that as a different question, so it would refuse to answer this
+ * one from cache anyway.
+ *
+ * An empty `model` restores the project default rather than clearing the field
+ * to nothing — "reset" is the only thing an empty selection can sensibly mean.
+ */
+app.post("/api/model", async (req, res) => {
+  try {
+    if (process.env.GEMINI_MODEL) {
+      return res.status(409).json({
+        success: false,
+        error: `GEMINI_MODEL is set in .env (${process.env.GEMINI_MODEL}), which wins over this selector. Remove it there to choose here.`
+      });
+    }
+
+    const asked = ((req.body || {}).model || "").trim();
+    // Names only, and only ones that look like a model. This value reaches a URL
+    // path in the probe, so anything else has no business being written here.
+    if (asked && !/^[A-Za-z0-9._-]{1,64}$/.test(asked)) {
+      return res.status(400).json({ success: false, error: "That does not read as a model name." });
+    }
+
+    const meta = readMeta();
+    meta.primaryModel = asked || DEFAULT_PRIMARY_MODEL;
+    writeMeta(meta);
+
+    // Whatever the breakers had learned described the old lead. Re-probe rather
+    // than inherit a verdict about a question nobody asked any more.
+    await refreshModelChain({ force: true });
+    console.log(`[Model Chain] Primary set to ${primaryModel()} from the GUI.`);
+
+    res.json({
+      success: true,
+      current: primaryModel(),
+      isDefault: primaryModel() === DEFAULT_PRIMARY_MODEL,
+      report: chain.report()
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });

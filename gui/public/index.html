@@ -53,6 +53,20 @@
           </svg>
           <span id="focus-mode-label">Focus</span>
         </button>
+        <!-- Which model leads. Small on purpose: the default is correct for
+             almost everyone, and the caption under it says what the default is
+             so nobody has to open a file to find out. Each option hovers the
+             measurement behind it — see `modelNote` in lib/modelScout.js. -->
+        <div class="model-pick" id="model-pick">
+          <div class="model-pick-row">
+            <span class="model-pick-label">Model</span>
+            <span class="model-pick-dot" id="model-pick-dot" data-verdict="unknown"></span>
+            <select id="select-model" class="model-pick-select"
+                    title="Which Gemini model leads. Fallbacks stay behind it either way."></select>
+          </div>
+          <span class="model-pick-note" id="model-pick-note"></span>
+        </div>
+
         <button id="btn-dev-stats" class="btn btn-secondary btn-icon-text" title="Gemini API Specs & Response Times">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="btn-icon">
             <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>

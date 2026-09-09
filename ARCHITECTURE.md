@@ -333,9 +333,50 @@ was reached. Without this, moving the primary to the lite alias would have taken
 effect tomorrow: the file written at 11:10 on 2026-09-09 still led with
 `gemini-flash-latest` and still had twenty-three hours of credibility left.
 
+**A merely SLOW primary keeps the lead** (`pinPrimary`, default since
+2026-09-09). The demotion rule above was calibrated on a full-flash alias that
+answered two tokens in 29,160ms and then met a fifty-page prompt as a timeout.
+That inference does not survive contact with the lite alias:
+
+```
+gemini-flash-lite-latest   two-token probe     33.3s
+gemini-flash-lite-latest   REAL 50-page batch  33.9s, all fifty pages
+```
+
+Near-identical, so the latency is fixed overhead in front of the request rather
+than a model grinding through tokens — the probe predicted nothing about the
+batch, and demoting on it cost the owner their chosen default for no measured
+benefit. Slowness is still measured and still reported (`degraded.led` tells the
+banner it led anyway); it just stops silently reordering the chain. Two guards
+make that safe to give up: the breaker opens on three 5xx from one key in ~45s,
+and a primary that fails its own **probe** still loses the lead — not answering
+and answering slowly are different claims. Pass `pinPrimary: false` for the old
+behaviour.
+
 Rebuilding the chain **adopts** the previous breakers. Fresh ones would forgive
 every model the run had just watched fail, so a model proven dead a minute ago
 would re-enter rotation because someone pressed Check now.
+
+### Choosing a model from the header
+
+A selector sits in the header beside Dev Stats. It writes `primaryModel` to
+`meta.json` via `POST /api/model`, which then re-probes — the cached verdict was
+reached under the old primary, and the cache is keyed to that, so it could not
+answer the new question anyway. Precedence: `GEMINI_MODEL` in `.env` wins (the
+selector reports itself locked rather than pretending to work), then the saved
+choice, then `DEFAULT_PRIMARY_MODEL`.
+
+Its options come from whatever the scout probed this session plus the default, so
+a model Google ships appears without an edit. Each one hovers what it actually
+did on a real 50-page batch — `modelNote()` in `modelScout.js` owns those
+verdicts, and a model nobody measured gets an inference from its tier that says
+plainly that nobody measured it. A dot carries the verdict of whatever is
+**serving**, which differs from the pick whenever the chain has stepped past it.
+
+One thing that only broke once the selector existed: while the primary was always
+a `-latest` alias it could never collide with a ranked candidate, because the
+ranking drops aliases. Picking a concrete model made it collide, and the round
+probed it twice. `discoverChain` de-duplicates its probe list now.
 
 `GEMINI_MODEL` in `.env` overrides the primary. `POST /api/reset-model-breaker`
 (`{rediscover:true}`) clears both breaker and latch and re-probes.

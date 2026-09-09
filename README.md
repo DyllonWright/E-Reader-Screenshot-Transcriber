@@ -175,9 +175,20 @@ output ceiling, so the lite tier gives up nothing this pipeline uses. Full-flash
 models stay in the chain *behind* the lite ones, for the day the lite tier is the
 one having trouble.
 
-To override anyway, set `GEMINI_MODEL` in `.env`. The **Model health** rows in
-the Dev Stats panel show the live chain, which model is serving, and anything
-currently stepped past.
+**To change it, use the selector in the header**, beside Dev Stats. Hovering an
+option tells you what that model actually did on a real 50-page batch — *"Answered
+in 33.9s with all 50 pages"* against *"Returned 503"* — rather than leaving you to
+pick from a list of names. A model nobody has measured says so instead of
+guessing at you. The dot beside the selector carries the verdict of whatever is
+serving right now, and the caption under it always names the default, so the way
+back is never more than one click. `GEMINI_MODEL` in `.env` overrides the
+selector, which then shows itself as locked.
+
+The chosen model keeps the lead even when a health check comes back slow. That
+reverses an earlier rule, and the measurement is why: the lite alias answered a
+two-token check in 33.3s and the real 50-page batch in 33.9s, so the slow check
+predicted nothing about the batch. A model that genuinely stops serving still
+gets stepped past — that is the breaker's job, and it now takes about 45 seconds.
 
 ### Quota
 

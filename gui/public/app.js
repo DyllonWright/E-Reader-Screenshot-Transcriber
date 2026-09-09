@@ -780,6 +780,7 @@ document.addEventListener("DOMContentLoaded", () => {
       // not in the page, the JSON, or a screenshot of either.
       renderKeyStatus(data.apiKeyPresent ? data.keyRing : null);
       renderModelHealth(data.modelHealth);
+      renderModelPicker(data.modelChoice, data.modelHealth);
  
       // Handle Background OCR Progress Heartbeat Widget
       const ocrCard = document.getElementById("ocr-progress-card");
@@ -2976,6 +2977,71 @@ document.addEventListener("DOMContentLoaded", () => {
    * model reads amber — the run continues on a fallback — and only a chain with
    * nowhere left to go reads red.
    */
+  /**
+   * The header model picker.
+   *
+   * Rebuilt from `/api/status` on every poll rather than once at load: the
+   * option list comes from whatever the scout probed, so a model that appears
+   * or drops out of Google's roster shows up here without a reload.
+   *
+   * Each option carries the measurement behind it as its `title`, because
+   * "gemini-3.8-flash" tells a person nothing and "returned 503 on the real
+   * batch" tells them everything they need to not pick it.
+   */
+  function renderModelPicker(choice, health) {
+    const box = document.getElementById("model-pick");
+    const select = document.getElementById("select-model");
+    const note = document.getElementById("model-pick-note");
+    const dot = document.getElementById("model-pick-dot");
+    if (!box || !select || !choice) return;
+
+    // Never redraw under an open dropdown — it closes it mid-choice, and this
+    // polls every few seconds.
+    if (document.activeElement === select) return;
+
+    const options = choice.options || [];
+    const signature = JSON.stringify([choice.current, choice.lockedByEnv, options.map(o => o.model)]);
+    if (select.dataset.signature !== signature) {
+      select.innerHTML = "";
+      for (const opt of options) {
+        const el = document.createElement("option");
+        el.value = opt.model;
+        el.textContent = opt.isDefault ? `${opt.model} · default` : opt.model;
+        el.title = opt.note || "";
+        el.dataset.verdict = opt.verdict || "unknown";
+        select.appendChild(el);
+      }
+      select.dataset.signature = signature;
+    }
+    select.value = choice.current;
+    select.disabled = Boolean(choice.lockedByEnv);
+
+    const picked = options.find(o => o.model === choice.current) || null;
+    const isDefault = choice.current === choice.default;
+
+    box.classList.toggle("is-custom", !isDefault && !choice.lockedByEnv);
+    box.classList.toggle("is-locked", Boolean(choice.lockedByEnv));
+
+    // The dot follows what is actually SERVING when that differs from the pick
+    // — a chain stepped past the choice is the more useful fact right then.
+    const serving = (health && health.active) || choice.current;
+    const servingOpt = options.find(o => o.model === serving);
+    dot.dataset.verdict = (servingOpt || picked || {}).verdict || "unknown";
+    dot.title = (servingOpt || picked || {}).note || "";
+
+    // The small line that always names the default, per the whole point of it.
+    if (choice.lockedByEnv) {
+      note.textContent = `locked by GEMINI_MODEL in .env`;
+    } else if (!isDefault) {
+      note.textContent = `custom · default is ${choice.default}`;
+    } else if (serving !== choice.current) {
+      note.textContent = `default · running on ${serving}`;
+    } else {
+      note.textContent = `default · ${(picked && picked.measured) ? "measured on a real batch" : "not measured here"}`;
+    }
+    box.title = (picked && picked.note) || "";
+  }
+
   function renderModelHealth(health) {
     const banner = document.getElementById("model-health-banner");
     if (!banner || !health) return;
@@ -3002,10 +3068,16 @@ document.addEventListener("DOMContentLoaded", () => {
       detail.textContent = `Every model tried (${(health.models || []).map(m => m.model).join(", ")}) returned errors across several keys. Runs will refuse rather than spend ten minutes each discovering it again.`;
     } else if (slow && stepped.length === 0) {
       const secs = (ms) => `${(ms / 1000).toFixed(1)}s`;
-      title.textContent = `Running on ${health.active}`;
-      detail.textContent = slow.reason === "slow"
-        ? `${slow.model} still answers, but took ${secs(slow.ms)} on the same two-token check that ${slow.bestModel} answered in ${secs(slow.bestMs)} — ${slow.factor}x slower. A long batch meets that as a timeout, so the run leads with the quicker model. Tomorrow's check restores ${slow.model} if it recovers.`
-        : `${slow.model} did not answer its own check${slow.status ? ` (${slow.status})` : ""}, so the run leads with ${slow.bestModel} instead of spending a full call to learn the same thing. Tomorrow's check restores ${slow.model} if it recovers.`;
+      title.textContent = slow.led
+        ? `Running on ${health.active} — slow check, kept the lead`
+        : `Running on ${health.active}`;
+      detail.textContent = slow.reason !== "slow"
+        ? `${slow.model} did not answer its own check${slow.status ? ` (${slow.status})` : ""}, so the run leads with ${slow.bestModel} instead of spending a full call to learn the same thing. Tomorrow's check restores ${slow.model} if it recovers.`
+        : slow.led
+          // Pinned: it kept the lead, and the banner says so rather than
+          // implying a switch that did not happen.
+          ? `${slow.model} took ${secs(slow.ms)} on the two-token check that ${slow.bestModel} answered in ${secs(slow.bestMs)} — ${slow.factor}x slower. Keeping it anyway: on this alias a slow check has not meant a slow batch, and the run steps aside on its own if it actually stops answering.`
+          : `${slow.model} still answers, but took ${secs(slow.ms)} on the same two-token check that ${slow.bestModel} answered in ${secs(slow.bestMs)} — ${slow.factor}x slower. A long batch meets that as a timeout, so the run leads with the quicker model. Tomorrow's check restores ${slow.model} if it recovers.`;
     } else {
       title.textContent = `Running on ${health.active}`;
       detail.textContent = `Stepped past ${stepped.join(", ")}. The chain returns to ${health.primary} on its own once it answers again.`;
@@ -3013,6 +3085,36 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function setupEventListeners() {
+    const selectModel = document.getElementById("select-model");
+    if (selectModel) {
+      selectModel.addEventListener("change", async () => {
+        const chosen = selectModel.value;
+        const note = document.getElementById("model-pick-note");
+        const previous = note ? note.textContent : "";
+        selectModel.disabled = true;
+        if (note) note.textContent = "checking\u2026";
+        try {
+          // The server re-probes on save, so this waits on a real answer rather
+          // than reporting success and letting the next poll contradict it.
+          const res = await fetch("/api/model", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ model: chosen })
+          });
+          const data = await res.json();
+          if (!data.success) throw new Error(data.error || "could not switch model");
+          await loadStatus();
+        } catch (err) {
+          console.error("Model switch failed:", err);
+          if (note) note.textContent = previous;
+          alert(`Could not switch model: ${err.message}`);
+          await loadStatus();
+        } finally {
+          selectModel.disabled = false;
+        }
+      });
+    }
+
     const btnResetBreaker = document.getElementById("btn-reset-breaker");
     if (btnResetBreaker) {
       btnResetBreaker.addEventListener("click", async () => {

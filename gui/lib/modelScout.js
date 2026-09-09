@@ -54,6 +54,31 @@ const DEFAULT_SLOW_FACTOR = 5;
 // Only a wait a person would notice counts as degradation.
 const DEFAULT_SLOW_FLOOR_MS = 8000;
 
+// Does a merely SLOW primary lose the lead? Since 2026-09-09, no.
+//
+// The rule above was calibrated on 2026-08-27 against a full-flash alias that
+// answered two tokens in 29,160ms and then met a fifty-page prompt as a timeout.
+// The inference — slow probe, therefore doomed batch — held for that model and
+// does not hold for this one. Measured the same day the primary moved to the lite
+// alias:
+//
+//   gemini-flash-lite-latest   two-token probe  33.3s
+//   gemini-flash-lite-latest   REAL 50-page batch  33.9s, all fifty pages
+//
+// Nearly identical. That is fixed queueing overhead in front of the request, not
+// a model grinding through tokens — so the probe latency predicted nothing about
+// the batch, and demoting on it cost the owner their chosen default for no
+// measured benefit. A slow probe still gets REPORTED, because a person watching a
+// 34-second call deserves to know why; it just stops silently reordering the
+// chain.
+//
+// Two guards make that safe to give up. The breaker now opens on three 5xx from
+// one key (~45s), so a primary that genuinely stops serving gets stepped past
+// mid-run rather than at the end of a ten-minute call. And a primary that fails
+// its own PROBE still loses the lead below — that is evidence of not answering,
+// which is a different claim from answering slowly.
+const DEFAULT_PIN_PRIMARY = true;
+
 // Names that answer `generateContent` but not for this pipeline's purpose —
 // audio, images, video, embeddings, research agents. Matching on the NAME reads
 // as fragile, and it is; the probe below is the real gate, and this only keeps
@@ -158,18 +183,27 @@ function rankModels(names, { tier = "flash", prefer = DEFAULT_PREFER } = {}) {
  * batch legitimately takes a minute, and a threshold that tolerated that would
  * never notice a model taking a minute to say "OK".
  *
- * The primary keeps the lead it earns by auto-updating — the owner's whole
- * reason for running an alias — and loses it only to a number, never to a
- * hardcoded preference. When the alias recovers, tomorrow's probe restores it
- * with no edit anywhere.
+ * With `pinPrimary` (the default — see `DEFAULT_PIN_PRIMARY`), the primary keeps
+ * the lead whenever it ANSWERED, however slowly, and the slowness is reported
+ * rather than acted on. Pass `pinPrimary: false` to let latency reorder the
+ * chain, which is what this did before 2026-09-09.
+ *
+ * Either way a primary that FAILED its probe drops behind the models that
+ * answered. Not answering and answering slowly are different claims, and only
+ * the first one says the chain should go elsewhere.
+ *
+ * `degraded.led` tells the caller which happened, so a banner can say "leading
+ * anyway" rather than "leading with the quicker model" and be right both times.
  *
  * @param {object} opts
  * @param {string} opts.primary          the alias the owner wants leading
  * @param {object[]} opts.checked        [{model, ok, ms}] from the probes
- * @returns {{chain: string[], degraded: null|{model, ms, bestModel, bestMs, factor}}}
+ * @param {boolean} [opts.pinPrimary]    keep the lead when merely slow
+ * @returns {{chain: string[], degraded: null|{model, ms, bestModel, bestMs, factor, led}}}
  */
 function orderByHealth({ primary, checked = [], slowFactor = DEFAULT_SLOW_FACTOR,
-                         slowFloorMs = DEFAULT_SLOW_FLOOR_MS } = {}) {
+                         slowFloorMs = DEFAULT_SLOW_FLOOR_MS,
+                         pinPrimary = DEFAULT_PIN_PRIMARY } = {}) {
   const answered = checked.filter((c) => c.ok && Number.isFinite(c.ms));
   const primaryProbe = answered.find((c) => c.model === primary) || null;
   const primaryAttempt = checked.find((c) => c.model === primary) || null;
@@ -202,7 +236,8 @@ function orderByHealth({ primary, checked = [], slowFactor = DEFAULT_SLOW_FACTOR
         bestModel: fallbacks[0],
         bestMs: others[0] ? others[0].ms : null,
         factor: null,
-        reason: "no answer"
+        reason: "no answer",
+        led: false
       }
     };
   }
@@ -219,19 +254,23 @@ function orderByHealth({ primary, checked = [], slowFactor = DEFAULT_SLOW_FACTOR
 
   if (!degraded) return { chain: [primary, ...healthyFirst(others, isSlow)], degraded: null };
 
-  // Demoted, not dropped: it stays in the chain behind the healthy models, so
-  // it still serves if every faster one goes down.
-  return {
-    chain: [...healthyFirst(others, isSlow), primary],
-    degraded: {
-      model: primary,
-      ms: primaryProbe.ms,
-      bestModel: best.model,
-      bestMs: best.ms,
-      factor: Math.round(factor * 10) / 10,
-      reason: "slow"
-    }
+  const note = {
+    model: primary,
+    ms: primaryProbe.ms,
+    bestModel: best.model,
+    bestMs: best.ms,
+    factor: Math.round(factor * 10) / 10,
+    reason: "slow",
+    led: pinPrimary
   };
+
+  // Pinned: slow is a thing to SAY, not a thing to act on. The 50-page batch
+  // that mattered took the same 34 seconds as the probe did.
+  if (pinPrimary) return { chain: [primary, ...healthyFirst(others, isSlow)], degraded: note };
+
+  // Unpinned: demoted, not dropped. It stays in the chain behind the healthy
+  // models, so it still serves if every faster one goes down.
+  return { chain: [...healthyFirst(others, isSlow), primary], degraded: note };
 }
 
 /**
@@ -252,6 +291,85 @@ function healthyFirst(entries, isSlow) {
   const crawling = [];
   for (const entry of entries) (isSlow(entry.ms) ? crawling : quick).push(entry.model);
   return [...quick, ...crawling];
+}
+
+// --- What each model did on a REAL batch ------------------------------------
+//
+// The selector in the header hovers these. They exist because the two-token
+// probe a person can see in the log says almost nothing about the job: on
+// 2026-09-09 the scout timed `gemini-flash-latest` at 1,082ms and led with it,
+// and the six real calls that followed all returned 503.
+//
+// So every verdict here comes from ONE identical 50-page batch — the pipeline's
+// actual prompt, ~17k input tokens — sent to each model on the same key that
+// day. Not a synthetic probe, and not a guess.
+const BAKE_OFF_DATE = "2026-09-09";
+
+const MEASURED = {
+  "gemini-flash-lite-latest": { verdict: "good", ms: 33900, note: "Answered in 33.9s with all 50 pages and no thinking tokens." },
+  "gemini-3.5-flash-lite":    { verdict: "good", ms: 34800, note: "Answered in 34.8s with all 50 pages and no thinking tokens." },
+  "gemini-3.1-flash-lite":    { verdict: "good", ms: 39200, note: "Answered in 39.2s with all 50 pages and no thinking tokens." },
+  "gemini-2.5-flash-lite":    { verdict: "mixed", ms: null, note: "Answered a two-token check in 0.6s, then returned 503 on the real batch — the oldest lite, and the least dependable of them." },
+  "gemini-flash-latest":      { verdict: "poor", ms: null, note: "Returned 503 (29.5s)." },
+  "gemini-3.8-flash":         { verdict: "poor", ms: null, note: "Returned 503 (9.4s)." },
+  "gemini-3.7-flash":         { verdict: "poor", ms: null, note: "Returned 503 (24.0s)." },
+  "gemini-3.6-flash":         { verdict: "poor", ms: null, note: "Returned 503, after grinding for 192.6s." },
+};
+
+// Why the full-flash models fail this particular job, said once.
+const WHY_FULL_FAILS =
+  "Full flash deliberates before it writes, and the free tier will not serve that " +
+  "on a prompt this size. Reformatting OCR text rewards no reasoning anyway.";
+
+const WHY_LITE_WORKS =
+  "Lite spends no thinking tokens and carries the same 1M-token context and 65k " +
+  "output ceiling, so it gives up nothing this pipeline uses.";
+
+/**
+ * A one-line hover hint for `model`, and a verdict word to colour it with.
+ *
+ * Measured models get what they actually did. Anything else gets an inference
+ * from its tier, clearly labelled as untested — a guess presented as a guess
+ * beats an empty tooltip, and beats a confident sentence nobody measured.
+ *
+ * @returns {{verdict: "good"|"mixed"|"poor"|"unknown", note: string, measured: boolean}}
+ */
+function modelNote(model, { isDefault = false } = {}) {
+  const name = String(model || "").replace(/^models\//, "");
+  const known = MEASURED[name];
+  const lead = isDefault ? "This project's default. " : "";
+
+  if (known) {
+    const why = known.verdict === "poor" ? ` ${WHY_FULL_FAILS}`
+      : known.verdict === "good" ? ` ${WHY_LITE_WORKS}`
+      : "";
+    return {
+      verdict: known.verdict,
+      measured: true,
+      note: `${lead}On a real 50-page batch, ${BAKE_OFF_DATE}: ${known.note}${why}`
+    };
+  }
+
+  const lite = /-lite(-latest)?$/.test(name) || /-lite-/.test(name);
+  if (lite) {
+    return {
+      verdict: "unknown",
+      measured: false,
+      note: `${lead}Not measured here. Every lite model tested on ${BAKE_OFF_DATE} handled a real 50-page batch. ${WHY_LITE_WORKS}`
+    };
+  }
+  if (/flash/.test(name)) {
+    return {
+      verdict: "unknown",
+      measured: false,
+      note: `${lead}Not measured here — but every full-flash model tested on ${BAKE_OFF_DATE} returned 503 on a real batch. ${WHY_FULL_FAILS}`
+    };
+  }
+  return {
+    verdict: "unknown",
+    measured: false,
+    note: `${lead}Not measured here. Nothing is known about how it handles a 50-page batch.`
+  };
 }
 
 /**
@@ -307,7 +425,8 @@ async function discoverChain(io, opts = {}) {
     // slow-but-200 never trips a breaker.
     primary = null,
     slowFactor = DEFAULT_SLOW_FACTOR,
-    slowFloorMs = DEFAULT_SLOW_FLOOR_MS
+    slowFloorMs = DEFAULT_SLOW_FLOOR_MS,
+    pinPrimary = DEFAULT_PIN_PRIMARY
   } = opts;
   const log = io.log || (() => {});
 
@@ -345,7 +464,14 @@ async function discoverChain(io, opts = {}) {
   // The primary goes through the SAME probe as the candidates. One extra
   // request a day, and it is the only way to learn that the alias answers but
   // takes twenty-nine seconds to do it.
-  const toProbe = primary ? [primary, ...ranked] : ranked;
+  //
+  // De-duplicated, and that matters now the primary need not be an alias. The
+  // ranking drops `-latest` names, so while the primary was always an alias it
+  // could never collide with a candidate. Since the header selector lets a
+  // person pick a concrete model, it can: choosing `gemini-3.5-flash-lite`
+  // probed it twice in one round (seen 2026-09-09), spending a request to learn
+  // something the previous line had just learned.
+  const toProbe = [...new Set(primary ? [primary, ...ranked] : ranked)];
   log(`Probing: ${toProbe.join(", ") || "(none)"} — one two-token request each.`);
 
   const checked = [];
@@ -370,14 +496,19 @@ async function discoverChain(io, opts = {}) {
   let ordered = chain;
   let degraded = null;
   if (primary) {
-    const verdict = orderByHealth({ primary, checked, slowFactor, slowFloorMs });
+    const verdict = orderByHealth({ primary, checked, slowFactor, slowFloorMs, pinPrimary });
     ordered = verdict.chain;
     degraded = verdict.degraded;
     // Name what actually LEADS, which is the highest-ranked healthy model — not
     // `bestModel`, which is merely the quickest. They differ whenever a newer
     // model answers a little slower than an older one.
     const leader = ordered[0] || primary;
-    if (degraded && degraded.reason === "slow") {
+    if (degraded && degraded.reason === "slow" && degraded.led) {
+      log(`${degraded.model} answered, but in ${degraded.ms}ms against ` +
+          `${degraded.bestMs}ms from ${degraded.bestModel} — ${degraded.factor}x slower. ` +
+          `Keeping the lead anyway: a slow two-token probe has not predicted a slow ` +
+          `batch on this alias, and the breaker steps past a model that truly stops serving.`);
+    } else if (degraded && degraded.reason === "slow") {
       log(`${degraded.model} answered, but in ${degraded.ms}ms against ` +
           `${degraded.bestMs}ms from ${degraded.bestModel} — ${degraded.factor}x slower. ` +
           `Leading with ${leader} until it recovers.`);
@@ -405,6 +536,7 @@ async function discoverChain(io, opts = {}) {
 module.exports = {
   rankModels,
   orderByHealth,
+  modelNote,
   discoverChain,
   cacheIsFresh,
   DEFAULT_LIMIT,
@@ -413,4 +545,5 @@ module.exports = {
   DEFAULT_DOUBTED_TTL_MS,
   DEFAULT_SLOW_FACTOR,
   DEFAULT_SLOW_FLOOR_MS,
+  DEFAULT_PIN_PRIMARY,
 };
