@@ -813,8 +813,25 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // Render batches interactive cards list
+  /**
+   * Render the batch cards, then reconcile the Constellation bar — always.
+   *
+   * The bar used to be updated by the last line of the body, which the
+   * empty-batch branch never reached because it returns early. Archiving the
+   * last day therefore left the bar reading "3 of 3 text-only days picked" and
+   * the launch button live, over an empty list (reported 2026-09-09). Not only
+   * cosmetic: the picks were still in the Set, so the button would have launched
+   * a run against days that had just been archived.
+   *
+   * Splitting the body out makes the reconcile structural rather than
+   * remembered, so the next early return added below cannot reintroduce this.
+   */
   function renderBatchList() {
+    renderBatchListBody();
+    updateConstellationBar();
+  }
+
+  function renderBatchListBody() {
     const selected = appState.selectedDate;
     batchListContainer.innerHTML = "";
 
@@ -926,8 +943,6 @@ document.addEventListener("DOMContentLoaded", () => {
       statWrapper.classList.add("hidden");
       renderEmptyIllustrations();
     }
-
-    updateConstellationBar();
   }
 
   // Render the clickable "recently used books" chips (queue of 3)
@@ -2493,6 +2508,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function updateConstellationBar() {
     if (!constellationCount || !btnConstellationLaunch) return;
+    // Recomputed from `datesInfo` every time rather than tracked incrementally.
+    // Archiving, a fresh import, and an OCR reclassification all change this
+    // set without going near the click handler that maintains the picks.
     const available = eligibleDates();
     // A day can leave the eligible list between renders (a new screenshot lands,
     // OCR reclassifies it). Dropping it from the picks keeps the count honest.
