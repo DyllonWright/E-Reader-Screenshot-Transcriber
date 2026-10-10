@@ -410,6 +410,24 @@ function cacheIsFresh(cache, now, ttlMs, doubtedTtlMs = DEFAULT_DOUBTED_TTL_MS, 
  * @param {object}   [opts] {limit, ttlMs, tier, now, force}
  * @returns {Promise<{chain: string[], checked: object[], cached: boolean}>}
  */
+/**
+ * The model Google really routed a numbered name to, or null.
+ *
+ * `models.list` keeps listing a deprecated name after Google starts routing it
+ * elsewhere: on 2026-10-09 `gemini-3.5-flash` answered as `gemini-3.6-flash`
+ * and `gemini-3.7-flash` as `gemini-3.8-flash`, both still listed. Read from
+ * the probe's own reply (`modelVersion`), so the next deprecation needs no edit
+ * here. An alias (`-latest`) routes by design and never counts, and a dated
+ * build of the same model (`<name>-05-2026`) answers for itself. Mirrors
+ * `redirected_to` in ClipPipeline's `foundation/model_scout.py`.
+ */
+function redirectedTo(model, verdict) {
+  const served = String((verdict && verdict.served) || "").replace("models/", "");
+  if (!served || !(verdict && verdict.ok) || String(model).endsWith("-latest")) return null;
+  if (served === model || served.startsWith(`${model}-`)) return null;
+  return served;
+}
+
 async function discoverChain(io, opts = {}) {
   const {
     limit = DEFAULT_LIMIT,
@@ -483,6 +501,16 @@ async function discoverChain(io, opts = {}) {
     } catch (err) {
       verdict = { ok: false, status: null, ms: null, error: err.message };
     }
+    const redirect = redirectedTo(model, verdict);
+    if (redirect) {
+      // Not a model of its own any more, so stepping onto it from a failing
+      // `redirect` would land on the same backend. Kept out of `ok` so the
+      // chain never holds it, and out of `doubted` below, because a redirect
+      // is a fact about the listing, not an outage.
+      checked.push({ model, ...verdict, ok: false, redirectedTo: redirect });
+      log(`  ${model}: answers as ${redirect} — a deprecated name, dropped.`);
+      continue;
+    }
     checked.push({ model, ...verdict });
     if (verdict.ok) {
       if (model !== primary) chain.push(model);
@@ -520,7 +548,7 @@ async function discoverChain(io, opts = {}) {
 
   // Did anything fail this round? Then this verdict describes a moment, not a
   // roster, and it should not outlive the moment by much.
-  const doubted = checked.some((c) => !c.ok);
+  const doubted = checked.some((c) => !c.ok && !c.redirectedTo);
 
   if (io.writeCache && ordered.length > 0) {
     io.writeCache({ checkedAt: now, primary, prefer, chain: ordered, checked, degraded, doubted });
@@ -535,6 +563,7 @@ async function discoverChain(io, opts = {}) {
 
 module.exports = {
   rankModels,
+  redirectedTo,
   orderByHealth,
   modelNote,
   discoverChain,

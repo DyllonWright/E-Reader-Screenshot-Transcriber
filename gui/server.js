@@ -171,7 +171,13 @@ async function doRefreshModelChain({ force = false } = {}) {
           body: JSON.stringify({ contents: [{ parts: [{ text: "Reply with exactly: OK" }] }] })
         }
       );
-      return { ok: res.ok, status: res.status, ms: Date.now() - startedAt };
+      const verdict = { ok: res.ok, status: res.status, ms: Date.now() - startedAt };
+      // The model that REALLY answered — how the scout spots a deprecated
+      // name Google now routes to another model.
+      if (res.ok) {
+        try { verdict.served = (await res.json()).modelVersion; } catch (err) { /* keep the verdict */ }
+      }
+      return verdict;
     },
     readCache: () => {
       try {

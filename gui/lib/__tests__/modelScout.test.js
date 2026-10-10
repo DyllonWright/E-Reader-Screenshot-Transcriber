@@ -5,7 +5,7 @@
 // against a tidy invention.
 "use strict";
 
-const { rankModels, discoverChain, cacheIsFresh, orderByHealth, modelNote } = require("../modelScout");
+const { rankModels, discoverChain, cacheIsFresh, orderByHealth, modelNote, redirectedTo } = require("../modelScout");
 const { ModelChain } = require("../geminiBreaker");
 
 let pass = 0;
@@ -123,6 +123,38 @@ console.log("\n== discovery probes and keeps only what answered ==");
   ok("dropped the 404 (withdrawn)", !out.chain.includes("gemini-2.5-flash"));
   ok("recorded every verdict for the log", out.checked.length === 4, out.checked.length);
   ok("not from cache", out.cached === false);
+}
+
+console.log("\n== a deprecated name routed to another model leaves the chain ==");
+{
+  // 2026-10-09: `models.list` still listed 3.7 and 3.5 flash, but 3.7 answered
+  // as 3.8 and 3.5 as 3.6. Stepping from a failing 3.8 onto 3.7 would hit the
+  // same backend. An alias routes by design and a dated build answers for
+  // itself, so both stay.
+  const SERVED = {
+    "gemini-flash-latest": "gemini-3.8-flash",
+    "gemini-3.8-flash": "gemini-3.8-flash",
+    "gemini-3.7-flash": "gemini-3.8-flash",
+    "gemini-3.6-flash": "gemini-3.6-flash",
+    "gemini-3.5-flash": "gemini-3.6-flash",
+    "gemini-3.5-flash-lite": "gemini-3.5-flash-lite-07-2026",
+  };
+  let written = null;
+  const out = await discoverChain({
+    listModels: async () => Object.keys(SERVED).map((m) => `models/${m}`),
+    probe: async (m) => ({ ok: true, status: 200, ms: 900, served: SERVED[m] }),
+    readCache: () => null,
+    writeCache: (d) => { written = d; },
+  }, { limit: 5, now: 1000, prefer: "full" });
+
+  ok("3.7 left the chain", !out.chain.includes("gemini-3.7-flash"), out.chain);
+  ok("3.5 left the chain", !out.chain.includes("gemini-3.5-flash"), out.chain);
+  ok("the real models stayed",
+    ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"].every((m) => out.chain.includes(m)), out.chain);
+  ok("a redirect is no outage", out.doubted === false, out.checked);
+  ok("the cache holds the clean chain", written && written.chain.join(",") === out.chain.join(","), written);
+  ok("an alias never counts", redirectedTo("gemini-flash-latest", { ok: true, served: "gemini-3.8-flash" }) === null);
+  ok("a failed probe never counts", redirectedTo("gemini-3.7-flash", { ok: false, served: "gemini-3.8-flash" }) === null);
 }
 
 console.log("\n== a fresh cache spends no requests at all ==");
