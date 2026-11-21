@@ -209,11 +209,11 @@ console.log("\n== scrubSecrets: one guard, both clients ==");
 console.log("\n== redactLabel: recognisable, not readable ==");
 {
   const { redactLabel } = require("../keyRing.js");
-  const r = redactLabel("sanders.llc147@gmail.com");
-  ok("keeps the first two characters", r.startsWith("sa"), r);
-  ok("keeps the domain", r.endsWith("@gmail.com"), r);
-  ok("hides the rest of the local part", r.indexOf("nders.llc147") === -1, r);
-  ok("length does not shrink (no free hint)", r.length === "sanders.llc147@gmail.com".length, r);
+  const r = redactLabel("alex.reader@example.com");
+  ok("keeps the first two characters", r.startsWith("al"), r);
+  ok("keeps the domain", r.endsWith("@example.com"), r);
+  ok("hides the rest of the local part", r.indexOf("ex.reader") === -1, r);
+  ok("length does not shrink (no free hint)", r.length === "alex.reader@example.com".length, r);
 
   const n = redactLabel("daathdata #2");
   ok("non-email labels redact too", n.startsWith("da") && n.indexOf("athdata") === -1, n);

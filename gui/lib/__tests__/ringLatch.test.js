@@ -128,12 +128,12 @@ console.log("\n== what it saves on the run that produced it ==");
 
 console.log("\n== accounts, not keys: Google meters per PROJECT ==");
 {
-  ok("strips a #2 suffix", accountOf("sanders.llc147 #2") === "sanders.llc147", accountOf("sanders.llc147 #2"));
-  ok("strips a mail domain", accountOf("sanders.llc147@gmail.com") === "sanders.llc147", accountOf("sanders.llc147@gmail.com"));
+  ok("strips a #2 suffix", accountOf("alex.reader #2") === "alex.reader", accountOf("alex.reader #2"));
+  ok("strips a mail domain", accountOf("alex.reader@example.com") === "alex.reader", accountOf("alex.reader@example.com"));
   ok("both spellings collapse to one account",
-    accountOf("sanders.llc147 #2") === accountOf("sanders.llc147@gmail.com"));
+    accountOf("alex.reader #2") === accountOf("alex.reader@example.com"));
   ok("genuinely different accounts stay apart",
-    accountOf("d.j.wright177@gmail.com") !== accountOf("d.j.wright1772@gmail.com"));
+    accountOf("sam.reader@example.com") !== accountOf("sam.reader2@example.com"));
   ok("an unlabelled key answers empty", accountOf(null) === "" && accountOf("") === "");
 }
 
@@ -141,8 +141,8 @@ console.log("\n== two keys of ONE account do not make a dry ring ==");
 {
   clock = PDT_MIDNIGHT_AUG27 + 12 * HOUR;
   const latch = make();
-  // Google meters the free tier per PROJECT, so `sanders.llc147@gmail.com` and
-  // `sanders.llc147 #2` draw on one pool. Both going dry is ONE project out of
+  // Google meters the free tier per PROJECT, so `alex.reader@example.com` and
+  // `alex.reader #2` draw on one pool. Both going dry is ONE project out of
   // room, not two, and latching there would refuse while eleven keys had room.
   ok("refuses on one account, however many of its keys",
     latch.consider({ accountsDry: 1, keysDry: 2, ringSize: 13 }) === false);

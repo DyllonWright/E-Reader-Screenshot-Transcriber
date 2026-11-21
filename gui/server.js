@@ -945,7 +945,7 @@ async function generateContentWithRetry(prompt, onStatusUpdate = null, meta = {}
   const keysOutOfRoom = new Set();
   // ACCOUNTS, not keys, and the distinction is the one that decides correctly.
   // Google meters the free tier per PROJECT, and this ring holds several keys
-  // per account — `sanders.llc147@gmail.com` and `sanders.llc147 #2` draw on
+  // per account — `alex.reader@example.com` and `alex.reader #2` draw on
   // one pool, so two of them going dry is ONE project out of room, not two.
   // Counting keys would call that evidence of a dry ring while eleven keys
   // still had room.

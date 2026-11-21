@@ -259,7 +259,7 @@ mid-probe cannot wedge the breaker shut.
 ### The latch, and why it counts distinct ACCOUNTS
 
 Google meters the free tier **per project, not per key**, and this ring holds
-several keys per account (`sanders.llc147@gmail.com` and `sanders.llc147 #2`
+several keys per account (`alex.reader@example.com` and `alex.reader #2`
 draw on one pool). Counting keys would call one project running out "the ring is
 dry" while eleven keys still had room, so `accountOf()` collapses a label to its
 account first.

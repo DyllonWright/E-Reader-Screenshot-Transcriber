@@ -114,7 +114,7 @@ function fingerprint(key) {
  * Keeps the first two characters and the domain, since recognising WHICH
  * account is live is the entire job of this string:
  *
- *     sanders.llc147@gmail.com  ->  sa••••••••••@gmail.com
+ *     alex.reader@example.com  ->  al•••••••••@example.com
  *     daathdata #2              ->  da••••••••
  */
 function redactLabel(label) {

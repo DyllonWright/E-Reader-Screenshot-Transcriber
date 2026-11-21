@@ -38,7 +38,7 @@ const MINUTE_LIMIT_CEILING_MS = 120000;
  *
  * Google meters the free tier per PROJECT, not per key — confirmed against the
  * rate-limit docs on 2026-08-28. This ring holds several keys per account, and
- * the labels say so: `sanders.llc147@gmail.com` and `sanders.llc147 #2` draw on
+ * the labels say so: `alex.reader@example.com` and `alex.reader #2` draw on
  * one pool. Counting those as two independent witnesses would call one project
  * running out "the ring is dry" while eleven other keys still had room.
  *
@@ -53,7 +53,7 @@ function accountOf(label) {
     .trim()
     .toLowerCase()
     .replace(/\s*#\d+\s*$/, "")   // "name #2" -> "name"
-    .replace(/@.*$/, "")            // "name@gmail.com" -> "name"
+    .replace(/@.*$/, "")            // "name@example.com" -> "name"
     .trim();
 }
 
