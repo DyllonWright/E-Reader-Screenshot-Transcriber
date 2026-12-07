@@ -1,0 +1,82 @@
+/* gui/public/bookend.css — Bookend mode only; style.css carries the system. */
+
+.hidden { display: none !important; }
+
+.mode-switch { display: flex; gap: 2px; padding: 3px; border: 1px solid var(--border-light); border-radius: var(--radius-md); background: rgba(255,255,255,0.02); }
+.mode-tab { padding: 7px 14px; border-radius: var(--radius-sm); font-size: 13px; font-weight: 600; color: var(--text-muted); text-decoration: none; transition: var(--transition-smooth); }
+.mode-tab:hover { color: var(--text-main); background: var(--secondary-hover); }
+.mode-tab.active { color: var(--text-main); background: hsla(195, 100%, 43%, 0.18); box-shadow: inset 0 0 0 1px hsla(195, 100%, 55%, 0.35); }
+
+.bookend-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; align-items: start; }
+.be-wide { grid-column: 1 / -1; }
+@media (max-width: 900px) { .bookend-grid { grid-template-columns: 1fr; } }
+
+.be-row { display: flex; gap: 8px; align-items: center; }
+.be-inline { display: flex; gap: 8px; align-items: center; font-size: 13px; }
+.be-spacer { flex: 1; }
+.be-status { font-size: 12px; color: var(--text-dim); font-family: var(--font-mono); min-height: 16px; margin: 6px 0; }
+.be-status.ok { color: var(--accent-green); }
+.be-status.err { color: var(--accent-gold); }
+
+.be-drop { display: block; border: 1px dashed rgba(255,255,255,0.14); border-radius: var(--radius-md); padding: 18px; text-align: center; cursor: pointer; font-size: 13px; color: var(--text-muted); margin-bottom: 10px; transition: var(--transition-smooth); }
+.be-drop:hover, .be-drop.over { border-color: var(--border-focus); background: hsla(195, 100%, 43%, 0.05); color: var(--text-main); }
+
+.be-books { list-style: none; display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.be-books li { display: flex; justify-content: space-between; gap: 10px; padding: 10px 12px; border: 1px solid var(--border-light); border-radius: var(--radius-md); cursor: pointer; font-size: 13px; transition: var(--transition-smooth); }
+.be-books li:hover { border-color: rgba(255,255,255,0.14); background: rgba(255,255,255,0.02); }
+.be-books li.active { border-color: var(--border-focus); background: hsla(195, 100%, 43%, 0.07); }
+.be-books .meta { font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); white-space: nowrap; }
+.be-books .done { color: hsl(275, 60%, 72%); }
+
+.be-kv { display: grid; grid-template-columns: 70px 1fr; gap: 8px 12px; align-items: center; margin-bottom: 14px; }
+.be-kv-wide { grid-template-columns: 110px 1fr; max-width: 900px; }
+.be-kv input[type="text"], .be-kv select { padding: 7px 10px; font-size: 13px; }
+
+.be-progress { margin: 12px 0 6px; }
+.be-log { margin-top: 10px; max-height: 220px; min-height: 60px; overflow-y: auto; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.6; color: var(--text-muted); background: hsl(230, 30%, 3%); border-radius: var(--radius-md); padding: 10px 12px; white-space: pre-wrap; }
+.be-log .hit { color: var(--accent-cyan); }
+.be-log .miss { color: var(--text-dim); }
+.be-log .done { color: hsl(275, 60%, 72%); }
+.be-log .err { color: var(--accent-gold); }
+
+.be-book-head { display: flex; gap: 16px; align-items: center; margin-bottom: 14px; }
+.be-book-head .section-title { margin-bottom: 4px; }
+.be-cover { width: 54px; border-radius: 4px; box-shadow: 0 4px 18px rgba(0,0,0,0.5); }
+
+.be-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+.be-actions .section-title { margin: 0 8px 0 0; }
+.be-warnings { list-style: none; font-size: 12px; color: var(--accent-gold); margin-bottom: 8px; }
+
+.be-table-wrap { overflow-x: auto; }
+.be-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.be-table th { text-align: left; font-weight: 600; color: var(--text-dim); font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; padding: 6px 8px; border-bottom: 1px solid var(--border-light); }
+.be-table td { padding: 6px 8px; border-bottom: 1px solid rgba(255,255,255,0.03); vertical-align: top; }
+.be-table tr.day-break td { border-top: 1px solid rgba(255,255,255,0.07); }
+.be-table input { width: 92px; padding: 4px 6px; font-size: 12.5px; font-family: var(--font-mono); background: rgba(255,255,255,0.03); border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--text-main); }
+.be-table input:hover { border-color: var(--border-light); }
+.be-table input:focus { border-color: var(--primary); outline: none; }
+.be-table input.date { width: 108px; }
+.be-table input.est { color: var(--text-dim); font-style: italic; }
+.be-anchor { min-width: 240px; max-width: 420px; }
+.be-anchor .where { font-family: var(--font-mono); font-size: 11px; display: flex; gap: 6px; align-items: center; }
+.be-anchor .snip { color: var(--text-dim); font-size: 11.5px; line-height: 1.4; margin-top: 2px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.be-anchor button, .be-table .x { background: none; border: none; color: var(--text-dim); cursor: pointer; font-size: 11px; padding: 0 2px; }
+.be-anchor button:hover, .be-table .x:hover { color: var(--accent-cyan); }
+.be-anchor .set { display: flex; gap: 4px; margin-top: 4px; }
+.be-anchor .set input { width: 100%; font-family: var(--font-sans); }
+
+/* Where a boundary came from — cyan = pinned by evidence, violet = carried
+   from a neighbour or the book's edge, gold = estimated by time. */
+.src { padding: 1px 6px; border-radius: 9px; font-size: 10.5px; white-space: nowrap; }
+.src-anchor { background: hsla(190, 100%, 50%, 0.12); color: var(--accent-cyan); }
+.src-chain { background: hsla(275, 60%, 60%, 0.14); color: hsl(275, 60%, 76%); }
+.src-edge { background: hsla(150, 80%, 40%, 0.13); color: hsl(150, 60%, 62%); }
+.src-split { background: hsla(42, 85%, 55%, 0.12); color: var(--accent-gold); }
+.src-est { color: var(--text-dim); font-style: italic; }
+.be-legend { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; font-size: 11px; }
+
+.be-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+.be-tabs button { background: rgba(255,255,255,0.03); border: 1px solid var(--border-light); color: var(--text-muted); border-radius: var(--radius-sm); padding: 4px 9px; font-size: 11.5px; font-family: var(--font-mono); cursor: pointer; }
+.be-tabs button.active { color: var(--text-main); border-color: var(--border-focus); background: hsla(195, 100%, 43%, 0.1); }
+.be-preview { width: 100%; min-height: 420px; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; resize: vertical; }
+.src-guess { background: hsla(190, 100%, 50%, 0.05); color: hsl(190, 60%, 70%); box-shadow: inset 0 0 0 1px hsla(190, 100%, 50%, 0.25); border-style: dashed; }

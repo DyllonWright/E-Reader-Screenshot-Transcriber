@@ -11,6 +11,11 @@ The tool has two operational modes:
 1. **GUI Mode** (primary) — `run.bat` → `node gui/server.js` → browser-based SPA
 2. **CLI Mode** (legacy) — `node processScreenshots.js` directly
 
+The GUI holds two ways in: the **Screenshots** pipeline (one screenshot per
+screen → Gemini → daily note) and **Bookend** mode (a book file + a few
+anchors per session → a whole-book Reading note, no Gemini). See
+[Bookend Mode](#bookend-mode).
+
 Both modes share the same core processing logic. The GUI server re-implements the pipeline from `processScreenshots.js` using the same algorithms — the duplication is intentional to allow headless CLI operation without Express overhead.
 
 ---
@@ -21,9 +26,12 @@ Both modes share the same core processing logic. The GUI server re-implements th
 /
 ├── gui/
 │   ├── server.js           Express backend (all API endpoints + pipeline execution)
-│   ├── lib/                Key ring, retry patience, pacing, Constellation scheduler
+│   ├── bookend.js          Bookend mode's routes (registered from server.js)
+│   ├── lib/                Key ring, retry patience, pacing, Constellation scheduler,
+│   │                       and Bookend's bookIndex / bookendSessions / journalSessions / screenAnchor
 │   └── public/
 │       ├── index.html      HTML structure — 4-step stepper SPA
+│       ├── bookend.html/.js/.css  Bookend mode page
 │       ├── style.css       All styling — CSS variables, glassmorphic dark theme
 │       └── app.js          All frontend JS — state management, fetch/SSE, DOM updates
 │
@@ -35,6 +43,8 @@ Both modes share the same core processing logic. The GUI server re-implements th
 ├── archive/                Archived raw screenshots after finalize: archive/YYYY-MM-DD/*.jpg (git-ignored)
 ├── .ocr_cache/             Auto-managed JSON cache: {text, isTextPage, mtime} per screenshot filename
 ├── .pipeline_cache/        Per-date pipeline state: {draftContent, illustrations, status} (git-ignored)
+├── bookend/<id>/           Bookend library: source book, flattened book.json, state.json, cover (git-ignored)
+├── .bookend_cache/         Screenshot OCR + purple-highlight reads for Bookend, by mtime (git-ignored)
 ├── meta.json               Auto-managed GUI persistence: {bookTitle, recentBooks[], imageContexts}
 ├── gemini_stats.json       Auto-managed call/request telemetry, 24hr UTC windows (git-ignored)
 ├── .env                    Secret: the GEMINI_API_KEY ring (git-ignored, as are .env.bak/.env.tmp)
@@ -142,6 +152,16 @@ Contains the same algorithms (fuzzRatio, findOverlapFuzzy, checkHeaderColors, ge
 | `POST` | `/api/open-explorer` | Run `explorer.exe` pointing to `output/`, `input` (screenshots), or `archive` per `{target}` |
 | `GET` | `/api/gemini-stats` | Fetch Gemini API response times, model specs, and token usage aggregated by 24hr UTC windows |
 | `POST` | `/api/clear-gemini-stats` | Reset recorded Gemini stats history (`gemini_stats.json`) |
+| `GET` | `/api/bookend/library` | Bookend: books in `bookend/`, plus the saved journal folder |
+| `POST` | `/api/bookend/add-book` | Bookend: `{path}` or `{name, data}` (EPUB / PDF) → flatten into `bookend/<id>/` |
+| `GET` | `/api/bookend/book/:id` | Bookend: meta, chapter list, saved state |
+| `POST` | `/api/bookend/book/:id/state` | Bookend: save `readingStart`, `readingEnd`, `since`, `finished`, `sessions`, `noteTitle` |
+| `POST` | `/api/bookend/book/:id/locate` | Bookend: `{text}` / `{page, of?}` / `{percent}` → a position |
+| `GET` | `/api/bookend/scan-stream` | Bookend SSE: OCR a folder's `_Evie` screenshots, place each in a book (`?folder&since&until&suffix`) |
+| `POST` | `/api/bookend/book/:id/journal` | Bookend: recover sessions from `YYYY-MM-DD.md` journal notes linking the book |
+| `POST` | `/api/bookend/book/:id/build-sessions` | Bookend: screenshots + journal → sessions (keeps hand edits) |
+| `GET` | `/api/bookend/book/:id/render` | Bookend: resolved sessions, per-day markdown, the stitched note |
+| `POST` | `/api/bookend/book/:id/save` | Bookend: write `output/books/<Note Title>.md` + cover |
 
 **Port:** `3301` for user runtime (`run.bat`), `3302` for developer / agent testing (`npm run dev` with `NO_AUTO_OPEN=1`). Avoids conflict with common dev servers on 3000.
 
@@ -451,6 +471,75 @@ function `POST /api/finalize` calls — extracted so the bulk path cannot drift
 from the single one) and then `archiveBatch()`. `mode=keep` writes the notes and
 leaves the screenshots. A date already stamped `completed` skips the finalize and
 goes straight to cleanup, so a repeat press cannot double-append a note.
+
+---
+
+## Bookend Mode
+
+The owner reads long books by text-to-speech and screenshots
+only the bookends of each sitting (sometimes one in the middle, sometimes no
+closing one). Bookend mode takes the book file itself and lifts each
+sitting's stretch out of it, then writes the note in the shape of the recent
+`Book Readings/*.md` notes: blank line, `![[<title> cover.jpg|300]]`, days
+newest-first headed `# Finished Reading` / `# Reading` / `# Started Reading`
+(the oldest day always takes "Started"),
+one `**HH:MM:SS**` chunk per ~1,900-character screen.
+
+### Pieces (`gui/lib/`, all pure, tested in `__tests__/bookend.test.js`)
+
+| File | Owns |
+|---|---|
+| `bookIndex.js` | EPUB → paragraphs (own zip reader over `zlib.inflateRaw`; no dependency), PDF via optional `pdfjs-dist`, cover extraction, a 3-word-shingle index, `locate()` |
+| `screenAnchor.js` | Tesseract words + pixel sampler → screen text and the **purple TTS highlight** (`rgb(90,75,92)` on `rgb(42,42,42)`, measured on Evie's dark theme) |
+| `bookendSessions.js` | shots → sittings, journal merge, the timeline (`resolveSessions`), chunking, rendering |
+| `journalSessions.js` | daily notes → sittings from lines linking `[[<Title> by <Author> Reading]]` |
+
+### Locating a screenshot
+
+`locate()` votes: every 3-word run of the OCR that also occurs in the book
+votes for an alignment, and neighbouring alignments pool (OCR drops and
+doubles words). A screen counts as from a book at ≥25% of its runs found, so a
+mixed folder sorts itself across the library — a screen from one book
+scores `null` against another. With purple on screen the anchor is the
+highlighted sentence; without it, the whole screen's block (top for a start,
+bottom for an end).
+
+### The one timeline rule
+
+Lay sittings end to end on a clock that runs only while reading. Every known
+position pins a point on that clock: screenshots, a typed phrase, a page, a
+percent, "Began at", "finished" + "Ends at". Between pins, position grows in
+proportion to reading time; past the last pin it grows at the measured pace
+(median over sittings pinned at both ends), else 950 chars/min.
+
+That one rule yields every mode:
+
+| Evidence | Outcome |
+|---|---|
+| both bookends every sitting | reproduced exactly |
+| missing closing screenshot | borrows the next sitting's opener (`next start`) |
+| text between two screenshot sittings | joins the earlier sitting, which runs on at the measured pace (warned) |
+| times only + "finished" (a book heard away from the phone) | split by sitting length (`time split`), snapped to paragraph starts |
+| `~` before an anchor | a guess: pins like any anchor, but evidence that contradicts it wins |
+| `p 118` on an EPUB | estimated at 2,000 chars/page; `p 118/320` scales by the real page count |
+| two anchors under 2,500 chars apart in the wrong order | the same screen shot twice — the next sitting's start wins |
+
+Every boundary carries its `source`, which the table colours: cyan = pinned
+by evidence, violet = carried from a neighbour, green = the book's edge,
+gold = time split, dashed = guess.
+
+### Journal recovery
+
+A line linking the book marks a sitting: its own `HH:MM`, else the nearest
+timed line above; the end = the next timed line, when 5–180 minutes later. An
+untimed line ("Read some [[…]]") borrowed a time that can sit hours early, so
+it folds into the next screenshot sitting that day; a sitting whose screenshots
+already closed does not swallow a later journal sitting (shots over four
+minutes, then a journal sitting half an hour later). A list item opening with the link names the
+book and records nothing. When the built note title finds no links (EPUB
+titles arrive mangled), the journal's own most-used link opening with the
+title's first words becomes the note title. Only daily notes get read, and only
+matching lines leave the route.
 
 ---
 

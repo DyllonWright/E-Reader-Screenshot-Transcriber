@@ -2982,6 +2982,12 @@ app.get("/api/constellation-finish-stream", async (req, res) => {
   }
 });
 
+// Bookend mode: a book file + session anchors instead of a screenshot per
+// screen. Its routes live in gui/bookend.js; see ARCHITECTURE.md "Bookend Mode".
+require("./bookend").register(app, {
+  projectRoot, outputDir, getTesseractScheduler, parseDateTimeFromFilename, readMeta, writeMeta,
+});
+
 // Start express server
 const server = app.listen(PORT, () => {
   console.log(`================================================`);

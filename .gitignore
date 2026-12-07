@@ -28,3 +28,8 @@ gemini_stats.json
 
 # Codex CLI session pointer — local, per-machine
 .context/
+
+# Bookend mode: uploaded books (copyrighted text), their flattened copies and
+# session state, and screenshot OCR with word boxes.
+/bookend/
+/.bookend_cache/
