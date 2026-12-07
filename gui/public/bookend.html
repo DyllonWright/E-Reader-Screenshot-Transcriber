@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bookend — Evie Transcriber</title>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="bookend.css">
+</head>
+<body>
+
+  <div class="cosmos" aria-hidden="true">
+    <div class="bg-gradient bg-grad-1"></div>
+    <div class="bg-gradient bg-grad-2"></div>
+    <div class="bg-gradient bg-grad-3"></div>
+    <div class="bg-gradient bg-grad-4"></div>
+  </div>
+
+  <div class="app-container">
+    <header class="app-header">
+      <div class="brand">
+        <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+          <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+        </svg>
+        <div class="brand-text">
+          <h1>Evie Transcriber</h1>
+          <p>Bookend · book file + session anchors → Reading note</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <nav class="mode-switch" aria-label="Mode">
+          <a href="/" class="mode-tab">Screenshots</a>
+          <a href="/bookend.html" class="mode-tab active" aria-current="page">Bookend</a>
+        </nav>
+      </div>
+    </header>
+
+    <main class="bookend-grid">
+
+      <!-- LIBRARY -->
+      <section class="glass-card" id="card-library">
+        <h2 class="section-title">Library</h2>
+        <label class="be-drop" id="be-drop">
+          <input type="file" id="be-file" accept=".epub,.pdf" hidden>
+          <span><b>Add book</b> · drop or pick EPUB / PDF</span>
+        </label>
+        <div class="be-row">
+          <input type="text" id="be-path" placeholder="…or a file path, e.g. C:\Users\…\Downloads\book.epub">
+          <button class="btn btn-secondary btn-small" id="be-path-add">Add</button>
+        </div>
+        <div class="be-status" id="be-lib-status"></div>
+        <ul class="be-books" id="be-books"></ul>
+      </section>
+
+      <!-- SCREENSHOTS -->
+      <section class="glass-card" id="card-scan">
+        <h2 class="section-title">Screenshots</h2>
+        <div class="be-kv">
+          <label for="be-folder">Folder</label><input type="text" id="be-folder" placeholder="folder of phone screenshots">
+          <label for="be-since">From</label><input type="text" id="be-since" placeholder="YYYY-MM-DD">
+          <label for="be-until">To</label><input type="text" id="be-until" placeholder="(today)">
+          <label for="be-suffix">App tag</label><input type="text" id="be-suffix" value="Evie">
+        </div>
+        <button class="btn btn-primary" id="be-scan">Scan &amp; place in books</button>
+        <div class="progress-bar-bg be-progress hidden" id="be-scan-bar"><div class="progress-bar-fill progress-bar-animated" id="be-scan-fill" style="width:0%"></div></div>
+        <div class="terminal-body be-log" id="be-scan-log"></div>
+      </section>
+
+      <!-- BOOK -->
+      <section class="glass-card be-wide hidden" id="card-book">
+        <div class="be-book-head">
+          <img id="be-cover" alt="" class="be-cover hidden">
+          <div>
+            <h2 class="section-title" id="be-book-title">—</h2>
+            <div class="be-status" id="be-book-meta"></div>
+          </div>
+        </div>
+
+        <div class="be-kv be-kv-wide">
+          <label for="be-note-title">Note</label><input type="text" id="be-note-title">
+          <label for="be-began">Began at</label><select id="be-began"></select>
+          <label for="be-ended">Ends at</label><select id="be-ended"></select>
+          <label for="be-since-date">Sessions from</label><input type="text" id="be-since-date" placeholder="YYYY-MM-DD · blank = all">
+          <label for="be-finished">Finished</label><span class="be-inline"><input type="checkbox" id="be-finished"> <span id="be-finished-hint" class="text-muted"></span></span>
+          <label for="be-journal">Journal</label>
+          <span class="be-row"><input type="text" id="be-journal" placeholder="folder of YYYY-MM-DD.md notes"><button class="btn btn-secondary btn-small" id="be-journal-import">Import times</button></span>
+        </div>
+
+        <div class="be-actions">
+          <button class="btn btn-primary" id="be-build">Build sessions</button>
+          <button class="btn btn-secondary btn-small" id="be-add-session">+ Session</button>
+          <span class="be-status" id="be-pace"></span>
+        </div>
+        <ul class="be-warnings" id="be-warnings"></ul>
+
+        <div class="be-table-wrap">
+          <table class="be-table" id="be-sessions">
+            <thead><tr><th>Date</th><th>Start</th><th>End</th><th>From</th><th>To</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="be-legend">
+          <span class="src src-anchor">▮ highlight</span>
+          <span class="src src-anchor">screenshot / text / %</span>
+          <span class="src src-chain">next start · previous end</span>
+          <span class="src src-edge">began here · finished</span>
+          <span class="src src-guess">≈ guess</span>
+          <span class="src src-split">time split</span>
+          <span class="src src-est">~ estimated time</span>
+        </div>
+      </section>
+
+      <!-- OUTPUT -->
+      <section class="glass-card be-wide hidden" id="card-output">
+        <div class="be-actions">
+          <h2 class="section-title">Note</h2>
+          <div class="be-tabs" id="be-tabs"></div>
+          <span class="be-spacer"></span>
+          <button class="btn btn-secondary btn-small" id="be-copy">Copy</button>
+          <button class="btn btn-primary btn-small" id="be-save">Save to output/books</button>
+          <button class="btn btn-secondary btn-small hidden" id="be-reveal" title="Open File Explorer with the saved note selected">Show in Explorer</button>
+        </div>
+        <div class="be-status" id="be-save-status"></div>
+        <textarea id="be-preview" class="be-preview" readonly spellcheck="false"></textarea>
+      </section>
+
+    </main>
+  </div>
+
+  <script src="bookend.js"></script>
+</body>
+</html>

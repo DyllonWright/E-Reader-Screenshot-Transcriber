@@ -48,3 +48,16 @@ lives in `transcribeTextOnlyDate` in `gui/server.js`.
 `finalizeBatch()` and `archiveBatch()` back BOTH the single-batch endpoints and
 the bulk finish. Change the single path and the bulk path follows — keep it that
 way rather than writing a second copy.
+
+## Bookend mode
+
+`/bookend.html` — a book file (EPUB, or PDF with `pdfjs-dist`) plus a few
+anchors per sitting (screenshots, journal times, a phrase, a page, a percent)
+→ one whole-book Reading note in `output/books/`. No Gemini. Routes in
+`gui/bookend.js`; logic in `gui/lib/bookIndex.js`, `bookendSessions.js`,
+`journalSessions.js`, `screenAnchor.js`. `ARCHITECTURE.md` "Bookend Mode"
+carries the one timeline rule every case falls out of — extend that rule
+rather than adding a special case beside it.
+
+- `bookend/` and `.bookend_cache/` hold copyrighted book text and must stay
+  git-ignored. This is a public repo.
