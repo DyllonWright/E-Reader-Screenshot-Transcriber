@@ -106,6 +106,12 @@ console.log("\n== a book that really uses dash dialogue keeps its dashes ==");
     (fixed.match(/^- /gm) || []).length === 2, fixed);
 }
 
+{
+  const bullets = "• Alpha\n• Bravo\n• Charlie";
+  ok("adjacent bullets count as three source lines", q.sourceUsesDashDialogue(bullets));
+  ok("repair preserves adjacent bullets from the source", q.repair(bullets, bullets) === bullets);
+}
+
 console.log("\n== re-asking is reserved for what repair cannot fix ==");
 {
   // Everything here is repairable, so it must NOT cost a request.
