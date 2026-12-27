@@ -79,8 +79,8 @@ function count(text, re) {
  */
 function sourceUsesDashDialogue(source) {
   const lines = String(source || "").split("\n");
-  const dashed = lines.filter((l) => DASH_LED.test(l) || /^[ \t]*[-–—][ \t]+\S/.test(l)).length;
-  DASH_LED.lastIndex = 0;
+  // DASH_LED is global. Start each line at zero even if the previous one matched.
+  const dashed = lines.filter((l) => l.search(DASH_LED) !== -1 || /^[ \t]*[-–—][ \t]+\S/.test(l)).length;
   return dashed >= 3 && dashed / Math.max(1, lines.length) >= 0.02;
 }
 
